@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sangfor/maas/internal/manager/bootstrap"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/internal/manager/upgrader"
 	"github.com/sangfor/maas/pkg/api"
@@ -19,24 +20,27 @@ const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
 // ServerConfig configures the maas-manager HTTP API server.
 type ServerConfig struct {
-	ClusterID      string
-	AuthToken      string
-	PluginUpgrader *upgrader.Controller
+	ClusterID            string
+	AuthToken            string
+	PluginUpgrader       *upgrader.Controller
+	PassthroughBootstrap *bootstrap.Runner
 }
 
 // Server exposes the maas-manager HTTP endpoints for receiving switch/upgrade configs and serving status.
 type Server struct {
-	worker   *reconciler.Worker
-	upgrader *upgrader.Controller
-	cfg      ServerConfig
+	worker    *reconciler.Worker
+	upgrader  *upgrader.Controller
+	bootstrap *bootstrap.Runner
+	cfg       ServerConfig
 }
 
 // NewServer creates a maas-manager Server.
 func NewServer(worker *reconciler.Worker, cfg ServerConfig) *Server {
 	return &Server{
-		worker:   worker,
-		upgrader: cfg.PluginUpgrader,
-		cfg:      cfg,
+		worker:    worker,
+		upgrader:  cfg.PluginUpgrader,
+		bootstrap: cfg.PassthroughBootstrap,
+		cfg:       cfg,
 	}
 }
 
@@ -49,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes/gpu-mode", s.withAuth(s.handleListNodeGPUModes))
 	mux.HandleFunc("POST /api/v1/plugin-upgrade", s.withAuth(s.handleApplyPluginUpgrade))
 	mux.HandleFunc("GET /api/v1/plugin-upgrade", s.withAuth(s.handleGetPluginUpgrade))
+	mux.HandleFunc("GET /api/v1/passthrough-plugin", s.withAuth(s.handleGetPassthroughPlugin))
 	return mux
 }
 
@@ -154,6 +159,19 @@ func (s *Server) handleGetPluginUpgrade(w http.ResponseWriter, _ *http.Request) 
 	st, ok := s.upgrader.GetStatus()
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "no plugin upgrade status recorded yet")
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleGetPassthroughPlugin(w http.ResponseWriter, _ *http.Request) {
+	if s.bootstrap == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "passthrough plugin bootstrap is not enabled")
+		return
+	}
+	st, ok := s.bootstrap.GetStatus()
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "no passthrough plugin bootstrap status recorded yet")
 		return
 	}
 	writeJSON(w, http.StatusOK, st)

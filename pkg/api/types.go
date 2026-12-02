@@ -90,6 +90,7 @@ func (p SwitchPhase) IsTerminal() bool {
 const (
 	ReasonNonNvidiaGPU          = "NonNvidiaGPU"
 	ReasonGPUInUse              = "GPUInUse"
+	ReasonExternalPluginManaged = "ExternalPluginManaged"
 	ReasonUnsupportedTransition = "UnsupportedTransition"
 	ReasonNodeNotFound          = "NodeNotFound"
 	ReasonAlreadyInTargetMode   = "AlreadyInTargetMode"
@@ -340,4 +341,77 @@ type PluginUpgradeStatus struct {
 	DeferredBusyNodes []string              `json:"deferredBusyNodes,omitempty"`
 	Message           string                `json:"message,omitempty"`
 	UpdatedAt         time.Time             `json:"updatedAt"`
+}
+
+// PassthroughBootstrapPhase represents the cluster bootstrap state of the default
+// NVIDIA passthrough device plugin managed by maas-manager.
+type PassthroughBootstrapPhase string
+
+const (
+	PassthroughPhasePending        PassthroughBootstrapPhase = "Pending"
+	PassthroughPhaseInstalling     PassthroughBootstrapPhase = "Installing"
+	PassthroughPhaseReady          PassthroughBootstrapPhase = "Ready"
+	PassthroughPhaseAlreadyPresent PassthroughBootstrapPhase = "AlreadyPresent"
+	PassthroughPhaseSkipped        PassthroughBootstrapPhase = "Skipped"
+	PassthroughPhaseDisabled       PassthroughBootstrapPhase = "Disabled"
+	PassthroughPhaseFailed         PassthroughBootstrapPhase = "Failed"
+)
+
+// IsValid reports whether p is a recognized PassthroughBootstrapPhase.
+func (p PassthroughBootstrapPhase) IsValid() bool {
+	switch p {
+	case PassthroughPhasePending,
+		PassthroughPhaseInstalling,
+		PassthroughPhaseReady,
+		PassthroughPhaseAlreadyPresent,
+		PassthroughPhaseSkipped,
+		PassthroughPhaseDisabled,
+		PassthroughPhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSettled reports whether bootstrap initialization has reached a stable final state
+// and no longer needs to create or poll the default passthrough DaemonSet.
+func (p PassthroughBootstrapPhase) IsSettled() bool {
+	switch p {
+	case PassthroughPhaseReady,
+		PassthroughPhaseAlreadyPresent,
+		PassthroughPhaseSkipped,
+		PassthroughPhaseDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	ReasonPassthroughInstalled      = "Installed"
+	ReasonPassthroughAlreadyPresent = "AlreadyPresent"
+	ReasonWaitingForTargetNodes     = "WaitingForTargetNodes"
+	ReasonWaitingForGPUResources    = "WaitingForGPUResources"
+	ReasonExternalPluginDetected    = "ExternalPluginDetected"
+	ReasonVGPUOnlyCluster           = "VGPUOnlyCluster"
+	ReasonBootstrapDisabled         = "Disabled"
+	ReasonBootstrapError            = "InstallError"
+)
+
+// PassthroughBootstrapStatus captures the initialization state of the default
+// NVIDIA passthrough device plugin in a compute cluster.
+type PassthroughBootstrapStatus struct {
+	ClusterID     string                    `json:"clusterId,omitempty"`
+	InstanceID    string                    `json:"instanceId,omitempty"`
+	Sequence      uint64                    `json:"sequence,omitempty"`
+	DaemonSetName string                    `json:"daemonSetName,omitempty"`
+	Namespace     string                    `json:"namespace,omitempty"`
+	Image         string                    `json:"image,omitempty"`
+	ManagedByMaas bool                      `json:"managedByMaas"`
+	Phase         PassthroughBootstrapPhase `json:"phase"`
+	Reason        string                    `json:"reason,omitempty"`
+	DesiredNodes  int32                     `json:"desiredNodes"`
+	ReadyNodes    int32                     `json:"readyNodes"`
+	Message       string                    `json:"message,omitempty"`
+	UpdatedAt     time.Time                 `json:"updatedAt"`
 }

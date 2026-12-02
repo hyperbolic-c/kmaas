@@ -251,3 +251,57 @@ func TestPluginUpgradeSpecValidateAndDefaults(t *testing.T) {
 		t.Fatalf("expected unknown plugin phase invalid")
 	}
 }
+
+func TestPassthroughBootstrapPhaseAndStatusJSON(t *testing.T) {
+	validPhases := []PassthroughBootstrapPhase{
+		PassthroughPhasePending,
+		PassthroughPhaseInstalling,
+		PassthroughPhaseReady,
+		PassthroughPhaseAlreadyPresent,
+		PassthroughPhaseSkipped,
+		PassthroughPhaseDisabled,
+		PassthroughPhaseFailed,
+	}
+	for _, p := range validPhases {
+		if !p.IsValid() {
+			t.Fatalf("expected phase %q to be valid", p)
+		}
+	}
+	if PassthroughBootstrapPhase("Bogus").IsValid() {
+		t.Fatalf("expected bogus passthrough phase invalid")
+	}
+
+	if !PassthroughPhaseReady.IsSettled() || !PassthroughPhaseAlreadyPresent.IsSettled() ||
+		!PassthroughPhaseSkipped.IsSettled() || !PassthroughPhaseDisabled.IsSettled() {
+		t.Fatalf("expected Ready/AlreadyPresent/Skipped/Disabled to be settled")
+	}
+	if PassthroughPhasePending.IsSettled() || PassthroughPhaseInstalling.IsSettled() || PassthroughPhaseFailed.IsSettled() {
+		t.Fatalf("expected Pending/Installing/Failed not to be settled")
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	st := PassthroughBootstrapStatus{
+		ClusterID:     "gpu-cluster-1",
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		Namespace:     "kube-system",
+		Image:         "nvcr.io/nvidia/k8s-device-plugin:v0.17.0",
+		ManagedByMaas: true,
+		Phase:         PassthroughPhaseReady,
+		Reason:        ReasonPassthroughInstalled,
+		DesiredNodes:  2,
+		ReadyNodes:    2,
+		Message:       "default nvidia passthrough device plugin is ready",
+		UpdatedAt:     now,
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var got PassthroughBootstrapStatus
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if got.ClusterID != st.ClusterID || got.Phase != st.Phase || !got.ManagedByMaas || got.ReadyNodes != 2 {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", got, st)
+	}
+}

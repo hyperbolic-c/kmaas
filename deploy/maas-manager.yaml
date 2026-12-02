@@ -16,9 +16,13 @@ rules:
   - apiGroups: [""]
     resources: ["nodes/status"]
     verbs: ["patch"]
-  # Read-only pod access across namespaces for GPU occupancy checks and plugin readiness verification.
+  # Read-only pod and daemonset access across namespaces for GPU occupancy checks,
+  # external NVIDIA plugin detection (e.g. GPU Operator), and plugin readiness verification.
   - apiGroups: [""]
     resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
@@ -102,9 +106,21 @@ spec:
           env:
             - name: MAAS_CLUSTER_ID
               value: gpu-cluster-1
-            # Use HTTPS in production (terminate TLS via Ingress/Gateway or service mesh).
+            # Automatically install default NVIDIA passthrough device plugin on fresh clusters.
+            # Set to "false" if NVIDIA GPU Operator or an external chart manages the device plugin.
+            - name: MAAS_INSTALL_DEFAULT_PASSTHROUGH_PLUGIN
+              value: "true"
+            - name: MAAS_PASSTHROUGH_IMAGE
+              value: nvcr.io/nvidia/k8s-device-plugin:v0.17.0
+            # Optional: restrict default passthrough DaemonSet to labeled GPU nodes or a specific RuntimeClass.
+            # - name: MAAS_PASSTHROUGH_NODE_SELECTOR
+            #   value: "nvidia.com/gpu.present=true"
+            # - name: MAAS_PASSTHROUGH_RUNTIME_CLASS
+            #   value: "nvidia"
+            # Reachable management-cluster endpoint for maas-controller (terminate TLS via Ingress/Gateway or service mesh;
+            # maas-controller itself serves plaintext HTTP on port 8080 inside the management cluster).
             - name: MAAS_CONTROLLER_URL
-              value: https://maas-controller.maas-system.svc:8080
+              value: https://maas-controller.example.com
             - name: MAAS_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:

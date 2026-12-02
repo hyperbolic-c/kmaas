@@ -86,3 +86,29 @@ func TestHTTPStatusReporterPluginUpgradeCallback(t *testing.T) {
 		t.Fatalf("unexpected callback path=%q payload=%+v", gotPath, received)
 	}
 }
+
+func TestHTTPStatusReporterPassthroughBootstrapCallback(t *testing.T) {
+	var gotPath string
+	var received api.PassthroughBootstrapStatus
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	reporter := NewHTTPStatusReporter(srv.URL, "tok", srv.Client())
+	err := reporter.ReportPassthroughBootstrap(context.Background(), api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseReady,
+		Reason:        api.ReasonPassthroughInstalled,
+	})
+	if err != nil {
+		t.Fatalf("ReportPassthroughBootstrap failed: %v", err)
+	}
+	if gotPath != "/api/v1/callbacks/passthrough-plugin" || received.Phase != api.PassthroughPhaseReady || !received.ManagedByMaas {
+		t.Fatalf("unexpected callback path=%q payload=%+v", gotPath, received)
+	}
+}
