@@ -5,7 +5,9 @@
 ## 架构概览
 
 - **`maas-controller`**（管理集群）：管理算力集群注册表、接收切换请求并下发给目标集群的 `maas-manager`，接收异步回调并聚合节点切换状态。
-- **`maas-manager`**（GPU 算力集群）：接收切换配置后入队到 `client-go` 限速工作队列（`workqueue`），执行幂等调和：
+- **`maas-manager`**（GPU 算力集群）：
+  - **初始化自动安装默认直通 Device Plugin**：首次部署到全新 K8s 集群时，自动安装 `nvidia-device-plugin-daemonset`（带最小权限 `ServiceAccount`、`FAIL_ON_INIT_ERROR=false` 兼容 CPU 节点，且出厂内置 `maas.sangfor.com/gpu-mode NotIn [switching, vgpu]` 亲和性排除）；若集群已存在同名插件、检测到外部 GPU Operator 插件或已为纯 vGPU 集群，则自动跳过/保留原配置绝不覆写，且不与 `delete-daemonset` 冲突；状态异步上报至 `maas-controller`（可通过 `--install-default-passthrough-plugin`、`--passthrough-image`、`--passthrough-runtime-class`、`--passthrough-node-selector` 定制）；
+  - 接收切换配置后入队到 `client-go` 限速工作队列（`workqueue`），执行幂等调和：
   1. 检测目标节点是否为 NVIDIA GPU 节点（非 NVIDIA 立即终止，返回 `NonNvidiaGPU`）；
   2. 检测目标节点 GPU 是否被非终态业务 Pod 占用（被占用立即终止，返回 `GPUInUse` 及占用 Pod 列表）；
   3. 临时 Cordon 节点并标记 `maas.sangfor.com/gpu-mode=switching`；
@@ -41,7 +43,11 @@ curl -X POST http://localhost:8080/api/v1/clusters/gpu-cluster-1/nodes/gpu-node-
   -H "Content-Type: application/json" \
   -d '{"targetMode":"vgpu","uninstallStrategy":"node-scoped","vgpuConfig":{"deviceSplitCount":10,"deviceMemoryScaling":1.0}}'
 
-# 3. 查询切换状态
+# 3. 查询集群默认直通插件初始化状态
+curl -H "Authorization: Bearer <token>" \
+  http://localhost:8080/api/v1/clusters/gpu-cluster-1/passthrough-plugin
+
+# 4. 查询切换状态
 curl -H "Authorization: Bearer <token>" \
   http://localhost:8080/api/v1/clusters/gpu-cluster-1/nodes/gpu-node-1/gpu-mode
 ```

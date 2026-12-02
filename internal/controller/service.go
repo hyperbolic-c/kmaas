@@ -232,3 +232,41 @@ func (s *Service) HandlePluginUpgradeCallback(status api.PluginUpgradeStatus) er
 func (s *Service) GetClusterPluginUpgradeStatus(clusterID string) (api.PluginUpgradeStatus, bool) {
 	return s.store.GetPluginUpgradeStatus(clusterID)
 }
+
+// HandlePassthroughBootstrapCallback validates and stores a cluster passthrough bootstrap callback.
+func (s *Service) HandlePassthroughBootstrapCallback(status api.PassthroughBootstrapStatus) error {
+	if strings.TrimSpace(status.ClusterID) == "" {
+		return errors.New("clusterId is required in passthrough bootstrap callback")
+	}
+	if !status.Phase.IsValid() {
+		return fmt.Errorf("invalid passthrough bootstrap phase %q", status.Phase)
+	}
+	if _, ok := s.store.GetCluster(status.ClusterID); !ok {
+		return fmt.Errorf("%w: %s", ErrClusterNotFound, status.ClusterID)
+	}
+	// Do not stamp missing UpdatedAt before SavePassthroughBootstrapStatus so stale
+	// timestamp-less messages cannot appear newer than existing timestamped entries.
+	s.store.SavePassthroughBootstrapStatus(status)
+	return nil
+}
+
+// GetClusterPassthroughBootstrapStatus returns the latest default passthrough plugin bootstrap status for clusterID.
+// On a cache miss (e.g., right after controller restart or cluster registration), it pulls live status from maas-manager.
+func (s *Service) GetClusterPassthroughBootstrapStatus(ctx context.Context, clusterID string) (api.PassthroughBootstrapStatus, bool) {
+	if st, ok := s.store.GetPassthroughBootstrapStatus(clusterID); ok {
+		return st, true
+	}
+	cluster, ok := s.store.GetCluster(clusterID)
+	if !ok || s.dispatcher == nil {
+		return api.PassthroughBootstrapStatus{}, false
+	}
+	st, err := s.dispatcher.FetchPassthroughBootstrap(ctx, cluster)
+	if err != nil || !st.Phase.IsValid() {
+		return api.PassthroughBootstrapStatus{}, false
+	}
+	if st.ClusterID == "" {
+		st.ClusterID = clusterID
+	}
+	s.store.SavePassthroughBootstrapStatus(st)
+	return s.store.GetPassthroughBootstrapStatus(clusterID)
+}

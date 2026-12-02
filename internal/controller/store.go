@@ -3,12 +3,13 @@ package controller
 import (
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/sangfor/maas/pkg/api"
 )
 
 // Store persists registered compute clusters, node GPU mode switch statuses,
-// and cluster-level plugin upgrade statuses.
+// cluster-level plugin upgrade statuses, and default passthrough bootstrap statuses.
 type Store interface {
 	SaveCluster(reg api.ClusterRegistration)
 	GetCluster(clusterID string) (api.ClusterRegistration, bool)
@@ -19,22 +20,26 @@ type Store interface {
 	ListStatuses(clusterID string) []api.SwitchStatus
 	SavePluginUpgradeStatus(status api.PluginUpgradeStatus)
 	GetPluginUpgradeStatus(clusterID string) (api.PluginUpgradeStatus, bool)
+	SavePassthroughBootstrapStatus(status api.PassthroughBootstrapStatus)
+	GetPassthroughBootstrapStatus(clusterID string) (api.PassthroughBootstrapStatus, bool)
 }
 
 // MemoryStore is a concurrency-safe in-memory implementation of Store.
 type MemoryStore struct {
-	mu             sync.RWMutex
-	clusters       map[string]api.ClusterRegistration
-	statuses       map[string]map[string]api.SwitchStatus
-	pluginUpgrades map[string]api.PluginUpgradeStatus
+	mu                   sync.RWMutex
+	clusters             map[string]api.ClusterRegistration
+	statuses             map[string]map[string]api.SwitchStatus
+	pluginUpgrades       map[string]api.PluginUpgradeStatus
+	passthroughBootstrap map[string]api.PassthroughBootstrapStatus
 }
 
 // NewMemoryStore constructs an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		clusters:       make(map[string]api.ClusterRegistration),
-		statuses:       make(map[string]map[string]api.SwitchStatus),
-		pluginUpgrades: make(map[string]api.PluginUpgradeStatus),
+		clusters:             make(map[string]api.ClusterRegistration),
+		statuses:             make(map[string]map[string]api.SwitchStatus),
+		pluginUpgrades:       make(map[string]api.PluginUpgradeStatus),
+		passthroughBootstrap: make(map[string]api.PassthroughBootstrapStatus),
 	}
 }
 
@@ -150,5 +155,57 @@ func (m *MemoryStore) GetPluginUpgradeStatus(clusterID string) (api.PluginUpgrad
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	st, ok := m.pluginUpgrades[clusterID]
+	return st, ok
+}
+
+// SavePassthroughBootstrapStatus stores cluster passthrough bootstrap status while defending against
+// stale, out-of-order, missing-timestamp, or equal-timestamp regression callbacks.
+func (m *MemoryStore) SavePassthroughBootstrapStatus(status api.PassthroughBootstrapStatus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if prev, ok := m.passthroughBootstrap[status.ClusterID]; ok {
+		// 1. Same manager instance: enforce strict monotonic sequence ordering independent of wall clock.
+		if prev.InstanceID != "" && status.InstanceID != "" && prev.InstanceID == status.InstanceID {
+			if status.Sequence <= prev.Sequence {
+				return
+			}
+		} else {
+			// 2. Different or legacy instance: never let a missing-timestamp callback overwrite a timestamped record.
+			if status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() {
+				return
+			}
+			// 3. Reject strictly older timestamps.
+			if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Before(prev.UpdatedAt) {
+				return
+			}
+			// 4. On equal timestamps, never regress a settled phase back to a non-settled phase,
+			// and do not overwrite when sequence is not strictly newer.
+			if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Equal(prev.UpdatedAt) {
+				if prev.Phase.IsSettled() && !status.Phase.IsSettled() {
+					return
+				}
+				if status.Sequence <= prev.Sequence {
+					return
+				}
+			}
+			// 5. Reject stale non-settled callback from a different instance if an already-settled
+			// record is newer or if the incoming sequence is lower without a newer timestamp.
+			if prev.Phase.IsSettled() && !status.Phase.IsSettled() &&
+				prev.InstanceID != "" && status.InstanceID != "" && prev.InstanceID != status.InstanceID &&
+				!prev.UpdatedAt.IsZero() && (status.UpdatedAt.IsZero() || !status.UpdatedAt.After(prev.UpdatedAt)) {
+				return
+			}
+		}
+	}
+	if status.UpdatedAt.IsZero() {
+		status.UpdatedAt = time.Now().UTC()
+	}
+	m.passthroughBootstrap[status.ClusterID] = status
+}
+
+func (m *MemoryStore) GetPassthroughBootstrapStatus(clusterID string) (api.PassthroughBootstrapStatus, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	st, ok := m.passthroughBootstrap[clusterID]
 	return st, ok
 }

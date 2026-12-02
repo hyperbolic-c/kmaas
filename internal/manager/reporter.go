@@ -13,10 +13,11 @@ import (
 	"github.com/sangfor/maas/pkg/api"
 )
 
-// StatusReporter delivers node GPU mode and plugin upgrade status updates back to maas-controller.
+// StatusReporter delivers node GPU mode, plugin upgrade, and passthrough bootstrap status updates back to maas-controller.
 type StatusReporter interface {
 	Report(ctx context.Context, status api.SwitchStatus) error
 	ReportPluginUpgrade(ctx context.Context, status api.PluginUpgradeStatus) error
+	ReportPassthroughBootstrap(ctx context.Context, status api.PassthroughBootstrapStatus) error
 }
 
 // HTTPStatusReporter posts status updates to maas-controller's callback endpoints.
@@ -50,6 +51,11 @@ func (r *HTTPStatusReporter) Report(ctx context.Context, status api.SwitchStatus
 // ReportPluginUpgrade sends cluster plugin upgrade status to maas-controller.
 func (r *HTTPStatusReporter) ReportPluginUpgrade(ctx context.Context, status api.PluginUpgradeStatus) error {
 	return r.postJSON(ctx, "/api/v1/callbacks/plugin-upgrade", status)
+}
+
+// ReportPassthroughBootstrap sends default passthrough plugin bootstrap status to maas-controller.
+func (r *HTTPStatusReporter) ReportPassthroughBootstrap(ctx context.Context, status api.PassthroughBootstrapStatus) error {
+	return r.postJSON(ctx, "/api/v1/callbacks/passthrough-plugin", status)
 }
 
 func (r *HTTPStatusReporter) postJSON(ctx context.Context, path string, payloadObj any) error {

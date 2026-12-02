@@ -129,9 +129,9 @@ func TestReconcilerTerminatesOnNonNvidiaNode(t *testing.T) {
 }
 
 type assertCordonedOccupancyChecker struct {
-	client     *fake.Clientset
-	pods       []string
-	sawCordon  bool
+	client    *fake.Clientset
+	pods      []string
+	sawCordon bool
 }
 
 func (a *assertCordonedOccupancyChecker) FindOccupyingPods(ctx context.Context, nodeName string) ([]string, error) {

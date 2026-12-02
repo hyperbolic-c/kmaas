@@ -4,42 +4,64 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/sangfor/maas/internal/manager"
+	"github.com/sangfor/maas/internal/manager/bootstrap"
 	"github.com/sangfor/maas/internal/manager/manifests"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/internal/manager/upgrader"
 	"github.com/sangfor/maas/pkg/api"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
 func main() {
+	defaultInstallPassthrough, err := envOrDefaultBool("MAAS_INSTALL_DEFAULT_PASSTHROUGH_PLUGIN", true)
+	if err != nil {
+		log.Fatalf("[maas-manager] invalid MAAS_INSTALL_DEFAULT_PASSTHROUGH_PLUGIN: %v", err)
+	}
+	defaultFailOnInitErr, err := envOrDefaultBool("MAAS_PASSTHROUGH_FAIL_ON_INIT_ERROR", false)
+	if err != nil {
+		log.Fatalf("[maas-manager] invalid MAAS_PASSTHROUGH_FAIL_ON_INIT_ERROR: %v", err)
+	}
+
 	var (
-		listenAddr            = flag.String("listen-addr", envOrDefault("MAAS_MANAGER_LISTEN_ADDR", ":8081"), "HTTP listen address")
-		clusterID             = flag.String("cluster-id", envOrDefault("MAAS_CLUSTER_ID", ""), "Cluster identifier")
-		controllerURL         = flag.String("controller-url", envOrDefault("MAAS_CONTROLLER_URL", ""), "maas-controller base URL for status callbacks")
-		authToken             = flag.String("auth-token", envOrDefault("MAAS_AUTH_TOKEN", ""), "Bearer token for authenticating inbound requests (prefer MAAS_AUTH_TOKEN env)")
-		callbackToken         = flag.String("callback-token", envOrDefault("MAAS_CALLBACK_TOKEN", ""), "Bearer token for outbound controller callbacks (defaults to MAAS_AUTH_TOKEN)")
-		allowInsecureNoAuth   = flag.Bool("allow-insecure-no-auth", false, "Explicitly allow running without an inbound Bearer token (development only)")
-		kubeconfig            = flag.String("kubeconfig", envOrDefault("KUBECONFIG", ""), "Path to kubeconfig (uses in-cluster config when empty)")
-		pluginNamespace       = flag.String("plugin-namespace", envOrDefault("MAAS_PLUGIN_NAMESPACE", manifests.DefaultPluginNamespace), "Namespace where device plugins run")
-		volcanoImage          = flag.String("volcano-image", envOrDefault("MAAS_VOLCANO_IMAGE", manifests.DefaultVolcanoImage), "Image for volcano-vgpu-device-plugin")
-		pluginUpgradeStrategy = flag.String("plugin-upgrade-strategy", envOrDefault("MAAS_PLUGIN_UPGRADE_STRATEGY", string(api.PluginUpgradeStrategyRolling)), "Plugin upgrade strategy: rolling or on-delete-idle")
-		pluginMaxUnavailable  = flag.Int("plugin-max-unavailable", envOrDefaultInt("MAAS_PLUGIN_MAX_UNAVAILABLE", 1), "Maximum unavailable plugin pods during upgrade")
-		runtimeClass          = flag.String("runtime-class", envOrDefault("MAAS_RUNTIME_CLASS", ""), "Optional RuntimeClassName for volcano-device-plugin (auto-inherited from passthrough DS when empty)")
-		requeueInterval       = flag.Duration("requeue-interval", 3*time.Second, "Requeue delay while waiting for plugin transitions")
-		switchTimeout         = flag.Duration("switch-timeout", 10*time.Minute, "Maximum duration allowed for a single node switch before timing out")
+		listenAddr                = flag.String("listen-addr", envOrDefault("MAAS_MANAGER_LISTEN_ADDR", ":8081"), "HTTP listen address")
+		clusterID                 = flag.String("cluster-id", envOrDefault("MAAS_CLUSTER_ID", ""), "Cluster identifier")
+		controllerURL             = flag.String("controller-url", envOrDefault("MAAS_CONTROLLER_URL", ""), "maas-controller base URL for status callbacks")
+		authToken                 = flag.String("auth-token", envOrDefault("MAAS_AUTH_TOKEN", ""), "Bearer token for authenticating inbound requests (prefer MAAS_AUTH_TOKEN env)")
+		callbackToken             = flag.String("callback-token", envOrDefault("MAAS_CALLBACK_TOKEN", ""), "Bearer token for outbound controller callbacks (defaults to MAAS_AUTH_TOKEN)")
+		allowInsecureNoAuth       = flag.Bool("allow-insecure-no-auth", false, "Explicitly allow running without an inbound Bearer token (development only)")
+		kubeconfig                = flag.String("kubeconfig", envOrDefault("KUBECONFIG", ""), "Path to kubeconfig (uses in-cluster config when empty)")
+		pluginNamespace           = flag.String("plugin-namespace", envOrDefault("MAAS_PLUGIN_NAMESPACE", manifests.DefaultPluginNamespace), "Namespace where device plugins run")
+		volcanoImage              = flag.String("volcano-image", envOrDefault("MAAS_VOLCANO_IMAGE", manifests.DefaultVolcanoImage), "Image for volcano-vgpu-device-plugin")
+		pluginUpgradeStrategy     = flag.String("plugin-upgrade-strategy", envOrDefault("MAAS_PLUGIN_UPGRADE_STRATEGY", string(api.PluginUpgradeStrategyRolling)), "Plugin upgrade strategy: rolling or on-delete-idle")
+		pluginMaxUnavailable      = flag.Int("plugin-max-unavailable", envOrDefaultInt("MAAS_PLUGIN_MAX_UNAVAILABLE", 1), "Maximum unavailable plugin pods during upgrade")
+		runtimeClass              = flag.String("runtime-class", envOrDefault("MAAS_RUNTIME_CLASS", ""), "Optional RuntimeClassName for volcano-device-plugin (auto-inherited from passthrough DS when empty)")
+		installDefaultPassthrough = flag.Bool("install-default-passthrough-plugin", defaultInstallPassthrough, "Automatically install default NVIDIA passthrough device plugin on initial cluster deployment when absent")
+		passthroughImage          = flag.String("passthrough-image", envOrDefault("MAAS_PASSTHROUGH_IMAGE", manifests.DefaultPassthroughImage), "Image for default nvidia-device-plugin-daemonset")
+		passthroughRuntimeClass   = flag.String("passthrough-runtime-class", envOrDefault("MAAS_PASSTHROUGH_RUNTIME_CLASS", ""), "Optional RuntimeClassName for default nvidia-device-plugin-daemonset (defaults to --runtime-class)")
+		passthroughNodeSelector   = flag.String("passthrough-node-selector", envOrDefault("MAAS_PASSTHROUGH_NODE_SELECTOR", ""), "Optional comma-separated k=v nodeSelector for default nvidia-device-plugin-daemonset")
+		passthroughFailOnInitErr  = flag.Bool("passthrough-fail-on-init-error", defaultFailOnInitErr, "Set FAIL_ON_INIT_ERROR on default nvidia-device-plugin-daemonset (false keeps CPU-only nodes healthy)")
+		requeueInterval           = flag.Duration("requeue-interval", 3*time.Second, "Requeue delay while waiting for plugin transitions")
+		switchTimeout             = flag.Duration("switch-timeout", 10*time.Minute, "Maximum duration allowed for a single node switch before timing out")
 	)
 	flag.Parse()
+
+	if err := validateCallbackConfig(*controllerURL, *clusterID); err != nil {
+		log.Fatalf("[maas-manager] invalid callback configuration: %v", err)
+	}
 
 	if *authToken == "" {
 		if !*allowInsecureNoAuth {
@@ -60,6 +82,15 @@ func main() {
 	}
 	if err := initialUpgradeSpec.Validate(); err != nil {
 		log.Fatalf("[maas-manager] invalid plugin upgrade configuration: %v", err)
+	}
+
+	parsedNodeSelector, err := parseNodeSelector(*passthroughNodeSelector)
+	if err != nil {
+		log.Fatalf("[maas-manager] invalid --passthrough-node-selector: %v", err)
+	}
+	effectivePassthroughRC := *passthroughRuntimeClass
+	if effectivePassthroughRC == "" {
+		effectivePassthroughRC = *runtimeClass
 	}
 
 	kubeClient, err := buildKubeClient(*kubeconfig)
@@ -93,16 +124,34 @@ func main() {
 		}
 	})
 
+	passthroughBootstrapper := bootstrap.New(kubeClient, bootstrap.Config{
+		ClusterID:        *clusterID,
+		Enabled:          *installDefaultPassthrough,
+		Namespace:        *pluginNamespace,
+		Image:            *passthroughImage,
+		RuntimeClassName: effectivePassthroughRC,
+		NodeSelector:     parsedNodeSelector,
+		FailOnInitError:  *passthroughFailOnInitErr,
+		RequeueInterval:  *requeueInterval,
+	})
+	bootstrapRunner := bootstrap.NewRunner(passthroughBootstrapper, func(ctx context.Context, st api.PassthroughBootstrapStatus) error {
+		log.Printf("[maas-manager] passthrough bootstrap status: seq=%d phase=%s reason=%s managed=%v message=%q",
+			st.Sequence, st.Phase, st.Reason, st.ManagedByMaas, st.Message)
+		return reporter.ReportPassthroughBootstrap(ctx, st)
+	})
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go worker.Run(ctx)
 	go upgradeCtrl.Run(ctx)
+	go bootstrapRunner.Run(ctx)
 
 	srv := manager.NewServer(worker, manager.ServerConfig{
-		ClusterID:      *clusterID,
-		AuthToken:      *authToken,
-		PluginUpgrader: upgradeCtrl,
+		ClusterID:            *clusterID,
+		AuthToken:            *authToken,
+		PluginUpgrader:       upgradeCtrl,
+		PassthroughBootstrap: bootstrapRunner,
 	})
 	httpServer := &http.Server{
 		Addr:              *listenAddr,
@@ -120,14 +169,15 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("[maas-manager] listening on %s (cluster=%q, pluginNamespace=%q, volcanoImage=%q, upgradeStrategy=%q)",
-		*listenAddr, *clusterID, *pluginNamespace, *volcanoImage, initialUpgradeSpec.EffectiveStrategy())
+	log.Printf("[maas-manager] listening on %s (cluster=%q, pluginNamespace=%q, volcanoImage=%q, upgradeStrategy=%q, installDefaultPassthrough=%v, passthroughImage=%q)",
+		*listenAddr, *clusterID, *pluginNamespace, *volcanoImage, initialUpgradeSpec.EffectiveStrategy(), *installDefaultPassthrough, *passthroughImage)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[maas-manager] server error: %v", err)
 	}
 
 	worker.Wait()
 	upgradeCtrl.Wait()
+	bootstrapRunner.Wait()
 }
 
 func buildKubeClient(kubeconfig string) (kubernetes.Interface, error) {
@@ -161,4 +211,54 @@ func envOrDefaultInt(key string, fallback int) int {
 		return fallback
 	}
 	return v
+}
+
+func validateCallbackConfig(controllerURL, clusterID string) error {
+	if strings.TrimSpace(controllerURL) != "" && strings.TrimSpace(clusterID) == "" {
+		return errors.New("cluster-id (MAAS_CLUSTER_ID) is required when controller-url (MAAS_CONTROLLER_URL) is configured")
+	}
+	return nil
+}
+
+func envOrDefaultBool(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean value %q for %s: %w", raw, key, err)
+	}
+	return v, nil
+}
+
+func parseNodeSelector(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			return nil, errors.New("empty selector segment in comma-separated nodeSelector")
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid selector pair %q: expected key=value", pair)
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid selector key %q: %s", k, strings.Join(errs, "; "))
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid selector value %q for key %q: %s", v, k, strings.Join(errs, "; "))
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("duplicate selector key %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
 }

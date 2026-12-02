@@ -44,9 +44,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/gpu-mode", s.withAdminAuth(s.handleListClusterGPUModes))
 	mux.HandleFunc("POST /api/v1/clusters/{clusterId}/plugin-upgrade", s.withAdminAuth(s.handleUpgradeClusterPlugin))
 	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/plugin-upgrade", s.withAdminAuth(s.handleGetClusterPluginUpgrade))
+	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/passthrough-plugin", s.withAdminAuth(s.handleGetClusterPassthroughPlugin))
 	// Callback endpoints authenticate per-cluster using the registered cluster's AuthToken.
 	mux.HandleFunc("POST /api/v1/callbacks/node-gpu-mode", s.handleCallback)
 	mux.HandleFunc("POST /api/v1/callbacks/plugin-upgrade", s.handlePluginUpgradeCallback)
+	mux.HandleFunc("POST /api/v1/callbacks/passthrough-plugin", s.handlePassthroughBootstrapCallback)
 	return mux
 }
 
@@ -211,6 +213,37 @@ func (s *Server) handlePluginUpgradeCallback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.service.HandlePluginUpgradeCallback(status); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
+}
+
+func (s *Server) handleGetClusterPassthroughPlugin(w http.ResponseWriter, r *http.Request) {
+	clusterID := r.PathValue("clusterId")
+	st, ok := s.service.GetClusterPassthroughBootstrapStatus(r.Context(), clusterID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no passthrough plugin bootstrap status recorded for cluster %q", clusterID))
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handlePassthroughBootstrapCallback(w http.ResponseWriter, r *http.Request) {
+	var status api.PassthroughBootstrapStatus
+	if err := decodeJSONStrict(w, r, &status); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if strings.TrimSpace(status.ClusterID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "clusterId is required in callback")
+		return
+	}
+	if err := s.service.AuthenticateCallback(status.ClusterID, r.Header.Get("Authorization"), s.cfg.AuthToken); err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.service.HandlePassthroughBootstrapCallback(status); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

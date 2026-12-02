@@ -12,18 +12,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 )
 
 const (
-	annotationCordonedBySwitch = "maas.sangfor.com/cordoned-by-switch"
-	annotationSwitchInProgress = "maas.sangfor.com/switch-in-progress"
-	annotationSwitchStartedAt  = "maas.sangfor.com/switch-started-at"
+	annotationCordonedBySwitch      = "maas.sangfor.com/cordoned-by-switch"
+	annotationSwitchInProgress      = "maas.sangfor.com/switch-in-progress"
+	annotationSwitchStartedAt       = "maas.sangfor.com/switch-started-at"
+	annotationInheritedRuntimeClass = "maas.sangfor.com/inherited-runtime-class"
 
 	defaultSwitchTimeout = 10 * time.Minute
 )
@@ -171,6 +172,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}
 	}
 
+	// Step 2b: Guard against external NVIDIA device plugin ownership (e.g., GPU Operator in another namespace)
+	// before cordoning or mutating node labels, so we never run two device plugins on the same GPU.
+	if !inProgress {
+		extPod, err := r.findExternalNvidiaPluginPodOnNode(ctx, req.NodeName)
+		if err != nil {
+			return Result{
+				Status: r.status(req, curMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+			}, err
+		}
+		if extPod != "" {
+			return Result{
+				Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonExternalPluginManaged,
+					fmt.Sprintf("switch terminated: node %q is managed by external NVIDIA device plugin pod %s; remove or exclude it before switching to vgpu",
+						req.NodeName, extPod), nil),
+			}, nil
+		}
+	}
+
 	// Step 3: Guard cluster-wide delete-daemonset strategy before mutating anything.
 	if !inProgress && req.EffectiveUninstallStrategy() == api.UninstallStrategyDeleteDaemonSet {
 		otherNodes, err := r.findOtherPassthroughNvidiaNodes(ctx, req.NodeName)
@@ -233,8 +252,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}
 	}
 
-	// Step 5: Uninstall legacy passthrough device plugin from this node (and capture any runtimeClassName).
-	inheritedRuntimeClass, err := r.uninstallPassthroughPlugin(ctx, req.EffectiveUninstallStrategy())
+	// Step 5: Uninstall legacy passthrough device plugin from this node (and persist any inherited runtimeClassName).
+	inheritedRuntimeClass, err := r.uninstallPassthroughPlugin(ctx, req.NodeName, req.EffectiveUninstallStrategy())
 	if err != nil {
 		return Result{
 			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
@@ -255,10 +274,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}, nil
 	}
 
+	// Also verify no external NVIDIA passthrough device plugin pod remains active on the node.
+	if extPod, err := r.findExternalNvidiaPluginPodOnNode(ctx, req.NodeName); err != nil {
+		return Result{
+			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+		}, err
+	} else if extPod != "" {
+		return Result{
+			Status: r.status(req, api.GPUModeSwitching, api.PhaseUninstallingOldPlugin, "",
+				fmt.Sprintf("waiting for external NVIDIA device plugin pod %s on node %q to terminate", extPod, req.NodeName), nil),
+			RequeueAfter: r.cfg.RequeueInterval,
+		}, nil
+	}
+
 	// Step 6: Install/reconcile Volcano vGPU device plugin stack and label node as vgpu.
 	effectiveRuntimeClass := r.cfg.RuntimeClassName
 	if effectiveRuntimeClass == "" {
 		effectiveRuntimeClass = inheritedRuntimeClass
+	}
+	if effectiveRuntimeClass == "" && node.Annotations != nil {
+		effectiveRuntimeClass = node.Annotations[annotationInheritedRuntimeClass]
 	}
 	if err := r.reconcileVolcanoStack(ctx, req.NodeName, req.EffectiveVGPUConfig(), effectiveRuntimeClass); err != nil {
 		return Result{
@@ -463,6 +498,7 @@ func (r *Reconciler) finishSwitchOnNode(ctx context.Context, nodeName string) (*
 		}
 		delete(updated.Annotations, annotationSwitchInProgress)
 		delete(updated.Annotations, annotationSwitchStartedAt)
+		delete(updated.Annotations, annotationInheritedRuntimeClass)
 		out, err := r.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{})
 		if err != nil {
 			return err
@@ -485,24 +521,96 @@ func (r *Reconciler) clearInProgressAnnotations(ctx context.Context, nodeName st
 		updated := n.DeepCopy()
 		delete(updated.Annotations, annotationSwitchInProgress)
 		delete(updated.Annotations, annotationSwitchStartedAt)
+		delete(updated.Annotations, annotationInheritedRuntimeClass)
 		_, err = r.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{})
 		return err
 	})
 }
 
-func (r *Reconciler) uninstallPassthroughPlugin(ctx context.Context, strategy api.UninstallStrategy) (string, error) {
+func (r *Reconciler) persistInheritedRuntimeClass(ctx context.Context, nodeName, runtimeClass string) error {
+	if strings.TrimSpace(runtimeClass) == "" {
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		n, err := r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if n.Annotations != nil && n.Annotations[annotationInheritedRuntimeClass] == runtimeClass {
+			return nil
+		}
+		updated := n.DeepCopy()
+		if updated.Annotations == nil {
+			updated.Annotations = map[string]string{}
+		}
+		updated.Annotations[annotationInheritedRuntimeClass] = runtimeClass
+		_, err = r.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (r *Reconciler) recordPassthroughDeletedState(ctx context.Context) error {
+	cmClient := r.client.CoreV1().ConfigMaps(r.cfg.Namespace)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing, err := cmClient.Get(ctx, manifests.PassthroughStateConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				return err
+			}
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      manifests.PassthroughStateConfigMapName,
+					Namespace: r.cfg.Namespace,
+					Labels: map[string]string{
+						manifests.LabelManagedBy: manifests.ManagedByMaasManager,
+					},
+				},
+				Data: map[string]string{
+					manifests.StateKeyPassthroughDeleted: "true",
+				},
+			}
+			_, createErr := cmClient.Create(ctx, cm, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(createErr) {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, manifests.PassthroughStateConfigMapName, createErr)
+			}
+			return createErr
+		}
+		if existing.Data != nil && existing.Data[manifests.StateKeyPassthroughDeleted] == "true" {
+			return nil
+		}
+		updated := existing.DeepCopy()
+		if updated.Data == nil {
+			updated.Data = map[string]string{}
+		}
+		updated.Data[manifests.StateKeyPassthroughDeleted] = "true"
+		_, err = cmClient.Update(ctx, updated, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (r *Reconciler) uninstallPassthroughPlugin(ctx context.Context, nodeName string, strategy api.UninstallStrategy) (string, error) {
 	dsClient := r.client.AppsV1().DaemonSets(r.cfg.Namespace)
 	var runtimeClass string
 
 	if strategy == api.UninstallStrategyDeleteDaemonSet {
-		if ds, err := dsClient.Get(ctx, r.cfg.PassthroughDaemonSetName, metav1.GetOptions{}); err == nil {
-			if ds.Spec.Template.Spec.RuntimeClassName != nil {
-				runtimeClass = *ds.Spec.Template.Spec.RuntimeClassName
+		ds, err := dsClient.Get(ctx, r.cfg.PassthroughDaemonSetName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("get passthrough daemonset before delete: %w", err)
+		}
+		if err == nil && ds.Spec.Template.Spec.RuntimeClassName != nil {
+			runtimeClass = *ds.Spec.Template.Spec.RuntimeClassName
+			if persistErr := r.persistInheritedRuntimeClass(ctx, nodeName, runtimeClass); persistErr != nil {
+				return "", fmt.Errorf("persist inherited runtimeClassName on node %q: %w", nodeName, persistErr)
 			}
 		}
-		err := dsClient.Delete(ctx, r.cfg.PassthroughDaemonSetName, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return "", fmt.Errorf("delete passthrough daemonset: %w", err)
+		if stateErr := r.recordPassthroughDeletedState(ctx); stateErr != nil {
+			return "", fmt.Errorf("persist passthrough delete intent: %w", stateErr)
+		}
+		if err == nil {
+			delErr := dsClient.Delete(ctx, r.cfg.PassthroughDaemonSetName, metav1.DeleteOptions{})
+			if delErr != nil && !apierrors.IsNotFound(delErr) {
+				return "", fmt.Errorf("delete passthrough daemonset: %w", delErr)
+			}
 		}
 		return runtimeClass, nil
 	}
@@ -528,6 +636,11 @@ func (r *Reconciler) uninstallPassthroughPlugin(ctx context.Context, strategy ap
 	})
 	if err != nil {
 		return "", fmt.Errorf("patch passthrough daemonset nodeAffinity: %w", err)
+	}
+	if runtimeClass != "" {
+		if persistErr := r.persistInheritedRuntimeClass(ctx, nodeName, runtimeClass); persistErr != nil {
+			return "", fmt.Errorf("persist inherited runtimeClassName on node %q: %w", nodeName, persistErr)
+		}
 	}
 	return runtimeClass, nil
 }
@@ -649,6 +762,32 @@ func (r *Reconciler) reconcileVolcanoNodeConfigMap(ctx context.Context, nodeName
 		return fmt.Errorf("reconcile %s configmap: %w", manifests.VolcanoNodeConfigMapName, err)
 	}
 	return nil
+}
+
+func (r *Reconciler) findExternalNvidiaPluginPodOnNode(ctx context.Context, nodeName string) (string, error) {
+	podList, err := r.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
+	})
+	if err != nil {
+		return "", fmt.Errorf("list pods on node %q for external plugin check: %w", nodeName, err)
+	}
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Spec.NodeName != nodeName {
+			continue
+		}
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		// Skip the managed passthrough plugin pod in r.cfg.Namespace.
+		if pod.Namespace == r.cfg.Namespace && pod.Labels[r.cfg.PassthroughPodLabelKey] == r.cfg.PassthroughPodLabelValue {
+			continue
+		}
+		if manifests.IsNvidiaPassthroughPod(pod, r.cfg.PassthroughPodLabelKey, r.cfg.PassthroughPodLabelValue) {
+			return fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), nil
+		}
+	}
+	return "", nil
 }
 
 func (r *Reconciler) hasPluginPodOnNode(ctx context.Context, nodeName, labelKey, labelVal string) (bool, error) {

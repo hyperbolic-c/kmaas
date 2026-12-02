@@ -9,13 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sangfor/maas/internal/manager/bootstrap"
 	"github.com/sangfor/maas/internal/manager/checker"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/pkg/api"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestManagerServerEndpointsAndAuth(t *testing.T) {
@@ -130,5 +134,68 @@ func TestManagerServerEndpointsAndAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || status.NodeName != "gpu-node-1" {
 		t.Fatalf("unexpected GET status: code=%d body=%+v", resp.StatusCode, status)
+	}
+}
+
+func TestManagerServerPassthroughPluginEndpoint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("create", "daemonsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca := action.(k8stesting.CreateAction)
+		ds := ca.GetObject().(*appsv1.DaemonSet).DeepCopy()
+		ds.Generation = 1
+		ds.Status.ObservedGeneration = 1
+		ds.Status.DesiredNumberScheduled = 1
+		ds.Status.UpdatedNumberScheduled = 1
+		ds.Status.NumberReady = 1
+		ds.Status.NumberAvailable = 1
+		if err := client.Tracker().Add(ds); err != nil {
+			return true, nil, err
+		}
+		return true, ds, nil
+	})
+	b := bootstrap.New(client, bootstrap.Config{
+		ClusterID: "cluster-gpu-1",
+		Enabled:   true,
+	})
+	runner := bootstrap.NewRunner(b, nil)
+	go runner.Run(ctx)
+	defer func() {
+		cancel()
+		runner.Wait()
+	}()
+
+	srv := NewServer(nil, ServerConfig{
+		ClusterID:            "cluster-gpu-1",
+		AuthToken:            "secret-mgr-token",
+		PassthroughBootstrap: runner,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Wait until bootstrap records status.
+	deadline := time.Now().Add(3 * time.Second)
+	var got api.PassthroughBootstrapStatus
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/passthrough-plugin", nil)
+		req.Header.Set("Authorization", "Bearer secret-mgr-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/v1/passthrough-plugin failed: %v", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(resp.Body).Decode(&got)
+			resp.Body.Close()
+			if got.Phase == api.PassthroughPhaseReady {
+				break
+			}
+		} else {
+			resp.Body.Close()
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got.Phase != api.PassthroughPhaseReady || !got.ManagedByMaas {
+		t.Fatalf("expected Ready managed by maas, got %+v", got)
 	}
 }

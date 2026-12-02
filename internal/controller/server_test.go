@@ -236,4 +236,87 @@ func TestControllerServerEndpointsPerClusterCallbackAuthAndGuards(t *testing.T) 
 	if resp.StatusCode != http.StatusOK || upg.Phase != api.PluginPhaseUpToDate || upg.ReadyNodes != 2 {
 		t.Fatalf("unexpected GET plugin-upgrade status: code=%d %+v", resp.StatusCode, upg)
 	}
+
+	// Passthrough plugin bootstrap callback auth, monotonic sequence/timestamp ordering, and query endpoints.
+	resp = doReq(http.MethodPost, "/api/v1/callbacks/passthrough-plugin", api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		InstanceID:    "inst-1",
+		Sequence:      2,
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseReady,
+		Reason:        api.ReasonPassthroughInstalled,
+		ReadyNodes:    2,
+		UpdatedAt:     now,
+	}, "c2-secret-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cross-cluster passthrough-plugin callback must fail with 401, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(http.MethodPost, "/api/v1/callbacks/passthrough-plugin", api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		InstanceID:    "inst-1",
+		Sequence:      2,
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseReady,
+		Reason:        api.ReasonPassthroughInstalled,
+		ReadyNodes:    2,
+		UpdatedAt:     now,
+	}, "c1-secret-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authentic passthrough-plugin callback, got %d", resp.StatusCode)
+	}
+
+	// Out-of-order lower sequence from same instance (even with newer wall clock) must be ignored.
+	resp = doReq(http.MethodPost, "/api/v1/callbacks/passthrough-plugin", api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		InstanceID:    "inst-1",
+		Sequence:      1,
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseInstalling,
+		UpdatedAt:     now.Add(time.Minute),
+	}, "c1-secret-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 ack on out-of-order sequence callback, got %d", resp.StatusCode)
+	}
+
+	// Missing-timestamp callback from another/legacy sender must NOT overwrite timestamped Ready status.
+	resp = doReq(http.MethodPost, "/api/v1/callbacks/passthrough-plugin", api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseInstalling,
+	}, "c1-secret-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 ack on missing-timestamp callback, got %d", resp.StatusCode)
+	}
+
+	// Equal-timestamp callback must NOT regress settled Ready back to Installing.
+	resp = doReq(http.MethodPost, "/api/v1/callbacks/passthrough-plugin", api.PassthroughBootstrapStatus{
+		ClusterID:     "c1",
+		InstanceID:    "inst-2",
+		Sequence:      1,
+		DaemonSetName: "nvidia-device-plugin-daemonset",
+		ManagedByMaas: true,
+		Phase:         api.PassthroughPhaseInstalling,
+		UpdatedAt:     now,
+	}, "c1-secret-token")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 ack on equal-timestamp regression callback, got %d", resp.StatusCode)
+	}
+
+	resp = doReq(http.MethodGet, "/api/v1/clusters/c1/passthrough-plugin", nil, "admin-token")
+	var pt api.PassthroughBootstrapStatus
+	_ = json.NewDecoder(resp.Body).Decode(&pt)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || pt.Phase != api.PassthroughPhaseReady || !pt.ManagedByMaas || pt.ReadyNodes != 2 {
+		t.Fatalf("unexpected GET passthrough-plugin status: code=%d %+v", resp.StatusCode, pt)
+	}
 }

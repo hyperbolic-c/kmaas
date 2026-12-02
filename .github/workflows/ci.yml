@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**", "fix/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Go Lint, Race Tests & Cross-Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet -mod=readonly ./...
+
+      - name: Run unit & integration tests with -race and coverage
+        run: |
+          go test -mod=readonly -race -count=1 -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tee coverage-summary.txt
+          {
+            echo "## Go Test Coverage"
+            echo '```'
+            tail -n 20 coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stress-test integration suite with -race (10x)
+        run: go test -mod=readonly -race -count=10 ./test/integration
+
+      - name: Cross-build Linux amd64 & arm64 binaries
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -mod=readonly -o "bin/maas-controller-linux-$arch" ./cmd/maas-controller
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -mod=readonly -o "bin/maas-manager-linux-$arch" ./cmd/maas-manager
+          done
+          ls -lh bin/
+
+  manifest-validate:
+    name: Kubernetes Manifest Schema Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          KUBECONFORM_VERSION=v0.6.7
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+
+      - name: Validate deploy manifests
+        run: kubeconform -strict -summary deploy/
+
+  kind-smoke:
+    name: Real Kubernetes (kind) RBAC & Smoke Test
+    runs-on: ubuntu-latest
+    needs: [test-and-build, manifest-validate]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binaries
+        run: make build
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kmaas-smoke
+          wait: 120s
+
+      - name: Run real-K8s RBAC & bootstrap smoke test
+        run: bash scripts/kind-smoke.sh

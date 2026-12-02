@@ -16,10 +16,11 @@ import (
 
 const maxDispatchResponseBytes = 1 << 20 // 1 MiB
 
-// Dispatcher pushes GPU mode switch and plugin upgrade requests to a compute cluster's maas-manager.
+// Dispatcher communicates with a compute cluster's maas-manager over HTTP.
 type Dispatcher interface {
 	Dispatch(ctx context.Context, cluster api.ClusterRegistration, req api.SwitchRequest) (api.SwitchStatus, error)
 	DispatchPluginUpgrade(ctx context.Context, cluster api.ClusterRegistration, spec api.PluginUpgradeSpec) (api.PluginUpgradeStatus, error)
+	FetchPassthroughBootstrap(ctx context.Context, cluster api.ClusterRegistration) (api.PassthroughBootstrapStatus, error)
 }
 
 // HTTPDispatcher dispatches switch requests over HTTP/JSON without following redirects.
@@ -113,6 +114,37 @@ func (d *HTTPDispatcher) DispatchPluginUpgrade(
 	var status api.PluginUpgradeStatus
 	if err := json.Unmarshal(body, &status); err != nil {
 		return api.PluginUpgradeStatus{}, fmt.Errorf("decode manager plugin upgrade response: %w", err)
+	}
+	return status, nil
+}
+
+func (d *HTTPDispatcher) FetchPassthroughBootstrap(
+	ctx context.Context,
+	cluster api.ClusterRegistration,
+) (api.PassthroughBootstrapStatus, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/passthrough-plugin", strings.TrimRight(cluster.ManagerURL, "/"))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return api.PassthroughBootstrapStatus{}, fmt.Errorf("build passthrough bootstrap fetch request: %w", err)
+	}
+	if cluster.AuthToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+cluster.AuthToken)
+	}
+
+	resp, err := d.Client.Do(httpReq)
+	if err != nil {
+		return api.PassthroughBootstrapStatus{}, fmt.Errorf("fetch passthrough bootstrap from cluster %q: %w", cluster.ClusterID, err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxDispatchResponseBytes))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return api.PassthroughBootstrapStatus{}, fmt.Errorf("manager returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var status api.PassthroughBootstrapStatus
+	if err := json.Unmarshal(body, &status); err != nil {
+		return api.PassthroughBootstrapStatus{}, fmt.Errorf("decode manager passthrough bootstrap response: %w", err)
 	}
 	return status, nil
 }
