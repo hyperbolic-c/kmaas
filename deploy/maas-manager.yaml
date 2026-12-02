@@ -1,0 +1,152 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: maas-manager
+  namespace: maas-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: maas-manager
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  # Required so maas-manager can reconcile volcano-device-plugin ClusterRole without RBAC escalation failure.
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  # Read-only pod access across namespaces for GPU occupancy checks and plugin readiness verification.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: maas-manager
+subjects:
+  - kind: ServiceAccount
+    name: maas-manager
+    namespace: maas-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: maas-manager
+---
+# Namespace-scoped write permissions restricted to the plugin namespace (kube-system).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: maas-manager-plugin-admin
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # Needed only in kube-system for on-delete-idle strategy to recreate outdated plugin pods on idle nodes.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: maas-manager-plugin-admin
+  namespace: kube-system
+subjects:
+  - kind: ServiceAccount
+    name: maas-manager
+    namespace: maas-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: maas-manager-plugin-admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maas-manager
+  namespace: maas-system
+  labels:
+    app: maas-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: maas-manager
+  template:
+    metadata:
+      labels:
+        app: maas-manager
+    spec:
+      serviceAccountName: maas-manager
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: maas-manager
+          image: maas-manager:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen-addr=:8081
+            - --plugin-namespace=kube-system
+          env:
+            - name: MAAS_CLUSTER_ID
+              value: gpu-cluster-1
+            # Use HTTPS in production (terminate TLS via Ingress/Gateway or service mesh).
+            - name: MAAS_CONTROLLER_URL
+              value: https://maas-controller.maas-system.svc:8080
+            - name: MAAS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: maas-manager-auth
+                  key: token
+          ports:
+            - name: http
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: maas-manager
+  namespace: maas-system
+spec:
+  selector:
+    app: maas-manager
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
