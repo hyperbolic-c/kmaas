@@ -82,13 +82,13 @@ func PodSpecMountsKubeletDevicePlugins(spec *corev1.PodSpec) bool {
 }
 
 // IsNvidiaPassthroughDaemonSet reports whether ds appears to be an NVIDIA passthrough
-// device plugin DaemonSet (excluding Volcano vGPU plugins), requiring kubelet device-plugin
-// mount evidence together with NVIDIA plugin labels/name/image markers to prevent false positives.
+// device plugin DaemonSet (excluding Volcano vGPU and non-NVIDIA vendor plugins),
+// requiring kubelet device-plugin mount evidence together with NVIDIA-specific markers.
 func IsNvidiaPassthroughDaemonSet(ds *appsv1.DaemonSet, managedLabelKey, managedLabelValue string) bool {
 	if ds == nil {
 		return false
 	}
-	if ds.Name == VolcanoDaemonSetName || isVolcanoPlugin(ds.Name, ds.Labels, ds.Spec.Template.Labels, ds.Spec.Template.Spec.Containers) {
+	if ds.Name == VolcanoDaemonSetName || isNonNvidiaPlugin(ds.Name, ds.Labels, ds.Spec.Template.Labels, ds.Spec.Template.Spec.Containers) {
 		return false
 	}
 	if !PodSpecMountsKubeletDevicePlugins(&ds.Spec.Template.Spec) {
@@ -100,12 +100,12 @@ func IsNvidiaPassthroughDaemonSet(ds *appsv1.DaemonSet, managedLabelKey, managed
 }
 
 // IsNvidiaPassthroughPod reports whether pod appears to be a running/non-terminal NVIDIA
-// passthrough device plugin Pod, verifying both kubelet device-plugins mount and NVIDIA plugin identity.
+// passthrough device plugin Pod, verifying both kubelet device-plugins mount and NVIDIA-specific identity.
 func IsNvidiaPassthroughPod(pod *corev1.Pod, managedLabelKey, managedLabelValue string) bool {
 	if pod == nil {
 		return false
 	}
-	if isVolcanoPlugin(pod.Name, pod.Labels, nil, pod.Spec.Containers) {
+	if isNonNvidiaPlugin(pod.Name, pod.Labels, nil, pod.Spec.Containers) {
 		return false
 	}
 	if !PodSpecMountsKubeletDevicePlugins(&pod.Spec) {
@@ -115,9 +115,19 @@ func IsNvidiaPassthroughPod(pod *corev1.Pod, managedLabelKey, managedLabelValue 
 		hasNvidiaPluginContainer(pod.Spec.Containers)
 }
 
-func isVolcanoPlugin(name string, l1, l2 map[string]string, containers []corev1.Container) bool {
-	lowerName := strings.ToLower(name)
-	if strings.Contains(lowerName, "volcano") || strings.Contains(lowerName, "vgpu") {
+func isNonNvidiaPlugin(name string, l1, l2 map[string]string, containers []corev1.Container) bool {
+	nonNvidiaTokens := []string{"volcano", "vgpu", "kunlunxin", "hygon", "ascend", "iluvatar", "metax", "cambricon"}
+	containsNonNvidia := func(s string) bool {
+		ls := strings.ToLower(s)
+		for _, tok := range nonNvidiaTokens {
+			if strings.Contains(ls, tok) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if containsNonNvidia(name) {
 		return true
 	}
 	for _, lbls := range []map[string]string{l1, l2} {
@@ -127,10 +137,12 @@ func isVolcanoPlugin(name string, l1, l2 map[string]string, containers []corev1.
 		if lbls[VolcanoPodLabelKey] == VolcanoPodLabelValue {
 			return true
 		}
+		if profile := lbls["maas.sangfor.com/device-stack-profile"]; profile != "" && !strings.HasSuffix(profile, "-nvidia") {
+			return true
+		}
 	}
 	for _, c := range containers {
-		lc := strings.ToLower(c.Name + " " + c.Image)
-		if strings.Contains(lc, "volcano") || strings.Contains(lc, "vgpu") {
+		if containsNonNvidia(c.Name + " " + c.Image) {
 			return true
 		}
 	}
@@ -139,7 +151,8 @@ func isVolcanoPlugin(name string, l1, l2 map[string]string, containers []corev1.
 
 func hasNvidiaPluginIdentity(name string, lbls map[string]string, managedLabelKey, managedLabelValue string) bool {
 	lowerName := strings.ToLower(name)
-	if strings.Contains(lowerName, "nvidia-device-plugin") || strings.Contains(lowerName, "k8s-device-plugin") {
+	if strings.Contains(lowerName, "nvidia-device-plugin") ||
+		(strings.Contains(lowerName, "nvidia") && strings.Contains(lowerName, "device-plugin")) {
 		return true
 	}
 	if lbls == nil {
@@ -164,7 +177,8 @@ func hasNvidiaPluginIdentity(name string, lbls map[string]string, managedLabelKe
 func hasNvidiaPluginContainer(containers []corev1.Container) bool {
 	for _, c := range containers {
 		lc := strings.ToLower(c.Name + " " + c.Image)
-		if strings.Contains(lc, "k8s-device-plugin") || strings.Contains(lc, "nvidia-device-plugin") {
+		if strings.Contains(lc, "nvidia-device-plugin") ||
+			(strings.Contains(lc, "nvidia") && strings.Contains(lc, "k8s-device-plugin")) {
 			return true
 		}
 	}

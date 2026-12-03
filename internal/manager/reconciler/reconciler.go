@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sangfor/maas/internal/manager/checker"
@@ -39,6 +40,7 @@ type Config struct {
 	PassthroughPodLabelValue string
 	RequeueInterval          time.Duration
 	SwitchTimeout            time.Duration
+	PassthroughMu            *sync.Mutex
 	GPUDetector              checker.GPUDetector
 	Occupancy                checker.OccupancyChecker
 	Clock                    func() time.Time
@@ -81,6 +83,9 @@ func New(client kubernetes.Interface, cfg Config) *Reconciler {
 	}
 	if cfg.SwitchTimeout <= 0 {
 		cfg.SwitchTimeout = defaultSwitchTimeout
+	}
+	if cfg.PassthroughMu == nil {
+		cfg.PassthroughMu = &sync.Mutex{}
 	}
 	detector := cfg.GPUDetector
 	if detector == nil {
@@ -593,6 +598,9 @@ func (r *Reconciler) uninstallPassthroughPlugin(ctx context.Context, nodeName st
 	var runtimeClass string
 
 	if strategy == api.UninstallStrategyDeleteDaemonSet {
+		r.cfg.PassthroughMu.Lock()
+		defer r.cfg.PassthroughMu.Unlock()
+
 		ds, err := dsClient.Get(ctx, r.cfg.PassthroughDaemonSetName, metav1.GetOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("get passthrough daemonset before delete: %w", err)

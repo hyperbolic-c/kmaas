@@ -11,13 +11,18 @@ import (
 
 	"github.com/sangfor/maas/internal/manager/bootstrap"
 	"github.com/sangfor/maas/internal/manager/checker"
+	"github.com/sangfor/maas/internal/manager/devicestack"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/apis/maas/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
+	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -197,5 +202,108 @@ func TestManagerServerPassthroughPluginEndpoint(t *testing.T) {
 	}
 	if got.Phase != api.PassthroughPhaseReady || !got.ManagedByMaas {
 		t.Fatalf("expected Ready managed by maas, got %+v", got)
+	}
+}
+
+func TestManagerServerAgentAuthSeparationAndNodeBinding(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	agentPodA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "maas-agent-node-a", Namespace: DefaultAgentNamespace},
+		Spec: corev1.PodSpec{
+			NodeName:           "node-a",
+			ServiceAccountName: DefaultAgentServiceAccount,
+		},
+	}
+	kube := fake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}},
+		agentPodA,
+	)
+	kube.PrependReactor("create", "tokenreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca := action.(k8stesting.CreateAction)
+		tr := ca.GetObject().(*authv1.TokenReview).DeepCopy()
+		if tr.Spec.Token == "projected-sa-token-node-a" {
+			tr.Status.Authenticated = true
+			tr.Status.User = authv1.UserInfo{
+				Username: "system:serviceaccount:maas-system:maas-agent",
+				Extra: map[string]authv1.ExtraValue{
+					"authentication.kubernetes.io/pod-name": {"maas-agent-node-a"},
+				},
+			}
+		}
+		return true, tr, nil
+	})
+
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		v1alpha1.DeviceStackStateGVR: "DeviceStackStateList",
+	})
+	dsRec := devicestack.NewReconciler(kube, devicestack.NewDynamicStateClient(dyn, v1alpha1.DefaultCRDNamespace), devicestack.Config{
+		ClusterID: "cluster-1",
+	})
+	dsCtrl := devicestack.NewController(kube, dsRec)
+	go dsCtrl.Run(ctx)
+	defer func() {
+		cancel()
+		dsCtrl.Wait()
+	}()
+
+	srv := NewServer(nil, ServerConfig{
+		ClusterID:          "cluster-1",
+		AuthToken:          "admin-secret",
+		AgentAuthToken:     "agent-dedicated-token",
+		AgentAuthenticator: NewKubeAgentAuthenticator(kube, DefaultAgentNamespace, DefaultAgentServiceAccount, DefaultAgentAudience),
+		DeviceStack:        dsCtrl,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. C1: Agent projected token for node-a CAN report for node-a (202).
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/node-a/hardware-report",
+		bytes.NewBufferString(`{"nodeName":"node-a","arch":"c86"}`))
+	req.Header.Set("Authorization", "Bearer projected-sa-token-node-a")
+	req.Header.Set(HeaderAgentPodName, "maas-agent-node-a")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("node-a report failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for authentic node-a report, got %d", resp.StatusCode)
+	}
+
+	// 2. C1: Node-a's projected token MUST NOT report for node-b (403 Forbidden).
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/node-b/hardware-report",
+		bytes.NewBufferString(`{"nodeName":"node-b","arch":"c86"}`))
+	req.Header.Set("Authorization", "Bearer projected-sa-token-node-a")
+	req.Header.Set(HeaderAgentPodName, "maas-agent-node-a")
+	resp, _ = ts.Client().Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when node-a identity attempts to report for node-b, got %d", resp.StatusCode)
+	}
+
+	// 3. C1: Neither projected agent token nor dedicated agent token may call admin endpoints (401).
+	for _, tok := range []string{"projected-sa-token-node-a", "agent-dedicated-token"} {
+		for _, path := range []string{"/api/v1/nodes/node-a/gpu-mode", "/api/v1/plugin-upgrade"} {
+			req, _ = http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewBufferString(`{}`))
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, _ = ts.Client().Do(req)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("agent token %q must get 401 on admin route %s, got %d", tok, path, resp.StatusCode)
+			}
+		}
+	}
+
+	// 4. M6: Mismatched clusterId in hardware report must be rejected with 400.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/node-a/hardware-report",
+		bytes.NewBufferString(`{"clusterId":"wrong-cluster","nodeName":"node-a","arch":"c86"}`))
+	req.Header.Set("Authorization", "Bearer agent-dedicated-token")
+	resp, _ = ts.Client().Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched clusterId, got %d", resp.StatusCode)
 	}
 }

@@ -16,6 +16,7 @@ vet:
 build:
 	go build -o bin/maas-controller ./cmd/maas-controller
 	go build -o bin/maas-manager ./cmd/maas-manager
+	go build -o bin/maas-agent ./cmd/maas-agent
 
 clean:
 	rm -rf bin coverage.out
