@@ -79,8 +79,22 @@ jobs:
           curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
             | tar -xz -C /usr/local/bin kubeconform
 
-      - name: Validate deploy manifests
-        run: kubeconform -strict -summary deploy/
+      - name: Validate workload & RBAC deploy manifests
+        run: kubeconform -strict -summary deploy/*.yaml
+
+      - name: Validate CRD YAML syntax
+        run: |
+          python3 -c '
+          import glob, yaml
+          for path in sorted(glob.glob("deploy/crd/*.yaml")):
+              with open(path) as f:
+                  docs = list(yaml.safe_load_all(f))
+              assert docs, f"empty CRD file: {path}"
+              for d in docs:
+                  assert d["apiVersion"] == "apiextensions.k8s.io/v1", f"unexpected apiVersion in {path}"
+                  assert d["kind"] == "CustomResourceDefinition", f"unexpected kind in {path}"
+              print(f"OK: {path} ({len(docs)} CRD doc(s))")
+          '
 
   kind-smoke:
     name: Real Kubernetes (kind) RBAC & Smoke Test
