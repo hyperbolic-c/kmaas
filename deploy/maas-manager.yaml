@@ -73,6 +73,37 @@ roleRef:
   kind: Role
   name: maas-manager-plugin-admin
 ---
+# Namespace-scoped permissions in maas-system for maas-device-stack-config ConfigMap and DeviceStackState CRD.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: maas-manager-system-admin
+  namespace: maas-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["maas.sangfor.com"]
+    resources: ["devicestackstates"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["maas.sangfor.com"]
+    resources: ["devicestackstates/status"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: maas-manager-system-admin
+  namespace: maas-system
+subjects:
+  - kind: ServiceAccount
+    name: maas-manager
+    namespace: maas-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: maas-manager-system-admin
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -1,0 +1,180 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: devicestackstates.maas.sangfor.com
+spec:
+  group: maas.sangfor.com
+  names:
+    kind: DeviceStackState
+    listKind: DeviceStackStateList
+    plural: devicestackstates
+    singular: devicestackstate
+    shortNames:
+      - dss
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Arch
+          type: string
+          jsonPath: .status.hardware.arch
+        - name: Profiles
+          type: string
+          jsonPath: .status.profilesSummary
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Components
+          type: string
+          jsonPath: .status.componentsSummary
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                nodeName:
+                  type: string
+                clusterId:
+                  type: string
+                desiredProfiles:
+                  type: array
+                  items:
+                    type: string
+                configHash:
+                  type: string
+              required:
+                - nodeName
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                profilesSummary:
+                  type: string
+                componentsSummary:
+                  type: string
+                matchedProfiles:
+                  type: array
+                  items:
+                    type: string
+                lastReconcileTime:
+                  type: string
+                  format: date-time
+                message:
+                  type: string
+                hardware:
+                  type: object
+                  properties:
+                    clusterId:
+                      type: string
+                    nodeName:
+                      type: string
+                    arch:
+                      type: string
+                    rawArch:
+                      type: string
+                    cpuVendor:
+                      type: string
+                    cpuModel:
+                      type: string
+                    osPrettyName:
+                      type: string
+                    kernelVersion:
+                      type: string
+                    reportedAt:
+                      type: string
+                      format: date-time
+                    devices:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          vendor:
+                            type: string
+                          pciVendorId:
+                            type: string
+                          pciDeviceId:
+                            type: string
+                          pciClass:
+                            type: string
+                          pciAddress:
+                            type: string
+                          model:
+                            type: string
+                          count:
+                            type: integer
+                          driverVersion:
+                            type: string
+                          deviceNodes:
+                            type: array
+                            items:
+                              type: string
+                components:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                      profile:
+                        type: string
+                      kind:
+                        type: string
+                      namespace:
+                        type: string
+                      resourceName:
+                        type: string
+                      image:
+                        type: string
+                      phase:
+                        type: string
+                      managedByMaas:
+                        type: boolean
+                      readyOnNode:
+                        type: boolean
+                      podName:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                    required:
+                      - type
+                      - status
+                      - reason
+                      - message
+                      - lastTransitionTime

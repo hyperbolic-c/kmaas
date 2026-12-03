@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sangfor/maas/internal/manager/bootstrap"
+	"github.com/sangfor/maas/internal/manager/devicestack"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/internal/manager/upgrader"
 	"github.com/sangfor/maas/pkg/api"
@@ -24,23 +25,26 @@ type ServerConfig struct {
 	AuthToken            string
 	PluginUpgrader       *upgrader.Controller
 	PassthroughBootstrap *bootstrap.Runner
+	DeviceStack          *devicestack.Controller
 }
 
-// Server exposes the maas-manager HTTP endpoints for receiving switch/upgrade configs and serving status.
+// Server exposes the maas-manager HTTP endpoints for receiving switch/upgrade/hardware configs and serving status.
 type Server struct {
-	worker    *reconciler.Worker
-	upgrader  *upgrader.Controller
-	bootstrap *bootstrap.Runner
-	cfg       ServerConfig
+	worker      *reconciler.Worker
+	upgrader    *upgrader.Controller
+	bootstrap   *bootstrap.Runner
+	deviceStack *devicestack.Controller
+	cfg         ServerConfig
 }
 
 // NewServer creates a maas-manager Server.
 func NewServer(worker *reconciler.Worker, cfg ServerConfig) *Server {
 	return &Server{
-		worker:    worker,
-		upgrader:  cfg.PluginUpgrader,
-		bootstrap: cfg.PassthroughBootstrap,
-		cfg:       cfg,
+		worker:      worker,
+		upgrader:    cfg.PluginUpgrader,
+		bootstrap:   cfg.PassthroughBootstrap,
+		deviceStack: cfg.DeviceStack,
+		cfg:         cfg,
 	}
 }
 
@@ -54,6 +58,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/plugin-upgrade", s.withAuth(s.handleApplyPluginUpgrade))
 	mux.HandleFunc("GET /api/v1/plugin-upgrade", s.withAuth(s.handleGetPluginUpgrade))
 	mux.HandleFunc("GET /api/v1/passthrough-plugin", s.withAuth(s.handleGetPassthroughPlugin))
+	mux.HandleFunc("POST /api/v1/nodes/{nodeName}/hardware-report", s.withAuth(s.handleHardwareReport))
+	mux.HandleFunc("GET /api/v1/nodes/{nodeName}/device-stack", s.withAuth(s.handleGetNodeDeviceStack))
+	mux.HandleFunc("GET /api/v1/device-stacks", s.withAuth(s.handleListDeviceStacks))
 	return mux
 }
 
@@ -175,6 +182,59 @@ func (s *Server) handleGetPassthroughPlugin(w http.ResponseWriter, _ *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleHardwareReport(w http.ResponseWriter, r *http.Request) {
+	if s.deviceStack == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "device stack reconciler is not enabled")
+		return
+	}
+	nodeName := r.PathValue("nodeName")
+	var report api.NodeHardwareReport
+	if err := decodeJSONStrict(w, r, &report); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if strings.TrimSpace(report.NodeName) != "" && report.NodeName != nodeName {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("path nodeName %q does not match body nodeName %q", nodeName, report.NodeName))
+		return
+	}
+	report.NodeName = nodeName
+	if report.ClusterID == "" {
+		report.ClusterID = s.cfg.ClusterID
+	}
+	if err := s.deviceStack.RecordHardwareReport(report); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":      "accepted",
+		"nodeName":    report.NodeName,
+		"arch":        report.Arch,
+		"profileKeys": report.ProfileKeys(),
+	})
+}
+
+func (s *Server) handleGetNodeDeviceStack(w http.ResponseWriter, r *http.Request) {
+	if s.deviceStack == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "device stack reconciler is not enabled")
+		return
+	}
+	nodeName := r.PathValue("nodeName")
+	st, ok := s.deviceStack.GetState(r.Context(), nodeName)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no DeviceStackState recorded for node %q", nodeName))
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleListDeviceStacks(w http.ResponseWriter, r *http.Request) {
+	if s.deviceStack == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "device stack reconciler is not enabled")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deviceStack.ListStates(r.Context()))
 }
 
 func decodeJSONStrict(w http.ResponseWriter, r *http.Request, dst any) error {

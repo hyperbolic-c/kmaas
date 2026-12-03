@@ -16,11 +16,14 @@ import (
 
 	"github.com/sangfor/maas/internal/manager"
 	"github.com/sangfor/maas/internal/manager/bootstrap"
+	"github.com/sangfor/maas/internal/manager/devicestack"
 	"github.com/sangfor/maas/internal/manager/manifests"
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/internal/manager/upgrader"
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/apis/maas/v1alpha1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -34,6 +37,10 @@ func main() {
 	defaultFailOnInitErr, err := envOrDefaultBool("MAAS_PASSTHROUGH_FAIL_ON_INIT_ERROR", false)
 	if err != nil {
 		log.Fatalf("[maas-manager] invalid MAAS_PASSTHROUGH_FAIL_ON_INIT_ERROR: %v", err)
+	}
+	defaultEnableDeviceStack, err := envOrDefaultBool("MAAS_ENABLE_DEVICE_STACK", true)
+	if err != nil {
+		log.Fatalf("[maas-manager] invalid MAAS_ENABLE_DEVICE_STACK: %v", err)
 	}
 
 	var (
@@ -54,6 +61,10 @@ func main() {
 		passthroughRuntimeClass   = flag.String("passthrough-runtime-class", envOrDefault("MAAS_PASSTHROUGH_RUNTIME_CLASS", ""), "Optional RuntimeClassName for default nvidia-device-plugin-daemonset (defaults to --runtime-class)")
 		passthroughNodeSelector   = flag.String("passthrough-node-selector", envOrDefault("MAAS_PASSTHROUGH_NODE_SELECTOR", ""), "Optional comma-separated k=v nodeSelector for default nvidia-device-plugin-daemonset")
 		passthroughFailOnInitErr  = flag.Bool("passthrough-fail-on-init-error", defaultFailOnInitErr, "Set FAIL_ON_INIT_ERROR on default nvidia-device-plugin-daemonset (false keeps CPU-only nodes healthy)")
+		enableDeviceStack         = flag.Bool("enable-device-stack", defaultEnableDeviceStack, "Enable multi-architecture device stack reconciliation and DeviceStackState CRD management")
+		deviceStackConfigNS       = flag.String("device-stack-config-namespace", envOrDefault("MAAS_DEVICE_STACK_CONFIG_NAMESPACE", devicestack.DefaultConfigMapNamespace), "Namespace for maas-device-stack-config ConfigMap")
+		deviceStackConfigName     = flag.String("device-stack-config-name", envOrDefault("MAAS_DEVICE_STACK_CONFIG_NAME", devicestack.DefaultConfigMapName), "Name of the device stack profile ConfigMap")
+		deviceStackStateNS        = flag.String("device-stack-state-namespace", envOrDefault("MAAS_DEVICE_STACK_STATE_NAMESPACE", v1alpha1.DefaultCRDNamespace), "Namespace for DeviceStackState CRD objects")
 		requeueInterval           = flag.Duration("requeue-interval", 3*time.Second, "Requeue delay while waiting for plugin transitions")
 		switchTimeout             = flag.Duration("switch-timeout", 10*time.Minute, "Maximum duration allowed for a single node switch before timing out")
 	)
@@ -93,7 +104,7 @@ func main() {
 		effectivePassthroughRC = *runtimeClass
 	}
 
-	kubeClient, err := buildKubeClient(*kubeconfig)
+	kubeClient, dynClient, err := buildKubeClients(*kubeconfig)
 	if err != nil {
 		log.Fatalf("[maas-manager] failed to build kubernetes client: %v", err)
 	}
@@ -140,18 +151,38 @@ func main() {
 		return reporter.ReportPassthroughBootstrap(ctx, st)
 	})
 
+	var deviceStackCtrl *devicestack.Controller
+	if *enableDeviceStack {
+		stateClient := devicestack.NewDynamicStateClient(dynClient, *deviceStackStateNS)
+		dsRec := devicestack.NewReconciler(kubeClient, stateClient, devicestack.Config{
+			ClusterID:          *clusterID,
+			ConfigNamespace:    *deviceStackConfigNS,
+			ConfigMapName:      *deviceStackConfigName,
+			StateNamespace:     *deviceStackStateNS,
+			PluginNamespace:    *pluginNamespace,
+			NvidiaImage:        *passthroughImage,
+			NvidiaRuntimeClass: effectivePassthroughRC,
+			RequeueInterval:    *requeueInterval,
+		})
+		deviceStackCtrl = devicestack.NewController(kubeClient, dsRec)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go worker.Run(ctx)
 	go upgradeCtrl.Run(ctx)
 	go bootstrapRunner.Run(ctx)
+	if deviceStackCtrl != nil {
+		go deviceStackCtrl.Run(ctx)
+	}
 
 	srv := manager.NewServer(worker, manager.ServerConfig{
 		ClusterID:            *clusterID,
 		AuthToken:            *authToken,
 		PluginUpgrader:       upgradeCtrl,
 		PassthroughBootstrap: bootstrapRunner,
+		DeviceStack:          deviceStackCtrl,
 	})
 	httpServer := &http.Server{
 		Addr:              *listenAddr,
@@ -169,8 +200,8 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("[maas-manager] listening on %s (cluster=%q, pluginNamespace=%q, volcanoImage=%q, upgradeStrategy=%q, installDefaultPassthrough=%v, passthroughImage=%q)",
-		*listenAddr, *clusterID, *pluginNamespace, *volcanoImage, initialUpgradeSpec.EffectiveStrategy(), *installDefaultPassthrough, *passthroughImage)
+	log.Printf("[maas-manager] listening on %s (cluster=%q, pluginNamespace=%q, volcanoImage=%q, upgradeStrategy=%q, installDefaultPassthrough=%v, passthroughImage=%q, enableDeviceStack=%v)",
+		*listenAddr, *clusterID, *pluginNamespace, *volcanoImage, initialUpgradeSpec.EffectiveStrategy(), *installDefaultPassthrough, *passthroughImage, *enableDeviceStack)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[maas-manager] server error: %v", err)
 	}
@@ -178,9 +209,12 @@ func main() {
 	worker.Wait()
 	upgradeCtrl.Wait()
 	bootstrapRunner.Wait()
+	if deviceStackCtrl != nil {
+		deviceStackCtrl.Wait()
+	}
 }
 
-func buildKubeClient(kubeconfig string) (kubernetes.Interface, error) {
+func buildKubeClients(kubeconfig string) (kubernetes.Interface, dynamic.Interface, error) {
 	var cfg *rest.Config
 	var err error
 	if kubeconfig != "" {
@@ -189,9 +223,17 @@ func buildKubeClient(kubeconfig string) (kubernetes.Interface, error) {
 		cfg, err = rest.InClusterConfig()
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return kubernetes.NewForConfig(cfg)
+	kubeClient, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	dynClient, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return kubeClient, dynClient, nil
 }
 
 func envOrDefault(key, fallback string) string {

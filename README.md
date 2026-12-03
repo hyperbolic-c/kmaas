@@ -1,11 +1,13 @@
-# MaaS GPU Mode Switcher (`maas-controller` & `maas-manager`)
+# MaaS GPU & Heterogeneous Device Stack Manager (`maas-controller` / `maas-manager` / `maas-agent`)
 
-用于跨集群管理 Kubernetes GPU 节点从 **GPU 直通模式**（`nvidia-device-plugin-daemonset`）安全切换到 **Volcano vGPU 模式**（`volcano-device-plugin`）的两个 Go 组件。
+用于跨集群管理 Kubernetes 异构算力硬件栈自动安装（支持 `x86-nvidia`、`arm-ascend`、`arm-iluvatar`、`c86-hygon`、`c86-kunlunxin`、`c86-iluvatar`、`c86-metax`）以及 NVIDIA GPU 节点从 **GPU 直通模式**（`nvidia-device-plugin-daemonset`）安全切换到 **Volcano vGPU 模式**（`volcano-device-plugin`）的 Go 组件集。
 
 ## 架构概览
 
-- **`maas-controller`**（管理集群）：管理算力集群注册表、接收切换请求并下发给目标集群的 `maas-manager`，接收异步回调并聚合节点切换状态。
+- **`maas-controller`**（管理集群）：管理算力集群注册表、接收切换/升级请求并下发给目标集群的 `maas-manager`，接收异步回调并聚合节点与集群状态。
+- **`maas-agent`**（算力集群各节点 DaemonSet）：只读采集宿主机 CPU 架构（区分 `x86` / `arm` / 海光 `c86`）与 PCIe 加速卡信息（支持 PCI Class 过滤防误判网卡/北桥），定期上报至 `maas-manager`。
 - **`maas-manager`**（GPU 算力集群）：
+  - **多架构设备栈自动调和与 `DeviceStackState` CRD**：自动维护 `maas-system/maas-device-stack-config` ConfigMap（内置 7 套默认硬件 Profile 映射表并支持 Informer 热加载），收到 `maas-agent` 上报后自动为节点打标（`maas.sangfor.com/arch`、`maas.sangfor.com/profile-*`）、幂等安装/更新对应厂商组件 DaemonSet，并将节点硬件与组件状态写入 `maas.sangfor.com/v1alpha1` `DeviceStackState`（简称 `dss`）CRD；
   - **初始化自动安装默认直通 Device Plugin**：首次部署到全新 K8s 集群时，自动安装 `nvidia-device-plugin-daemonset`（带最小权限 `ServiceAccount`、`FAIL_ON_INIT_ERROR=false` 兼容 CPU 节点，且出厂内置 `maas.sangfor.com/gpu-mode NotIn [switching, vgpu]` 亲和性排除）；若集群已存在同名插件、检测到外部 GPU Operator 插件或已为纯 vGPU 集群，则自动跳过/保留原配置绝不覆写，且不与 `delete-daemonset` 冲突；状态异步上报至 `maas-controller`（可通过 `--install-default-passthrough-plugin`、`--passthrough-image`、`--passthrough-runtime-class`、`--passthrough-node-selector` 定制）；
   - 接收切换配置后入队到 `client-go` 限速工作队列（`workqueue`），执行幂等调和：
   1. 检测目标节点是否为 NVIDIA GPU 节点（非 NVIDIA 立即终止，返回 `NonNvidiaGPU`）；
