@@ -8,16 +8,25 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/sangfor/maas/pkg/api"
 )
 
+const (
+	// HeaderAgentPodName identifies the maas-agent Pod name so maas-manager can bind
+	// TokenReview authentication cryptographically to the Pod's scheduled spec.nodeName.
+	HeaderAgentPodName = "X-Maas-Agent-Pod"
+)
+
 // HTTPReporter posts NodeHardwareReport payloads from maas-agent to maas-manager.
 type HTTPReporter struct {
 	ManagerURL   string
 	AuthToken    string
+	TokenFile    string
+	AgentPodName string
 	Client       *http.Client
 	MaxRetries   int
 	RetryBackoff time.Duration
@@ -35,6 +44,17 @@ func NewHTTPReporter(managerURL, authToken string, client *http.Client) *HTTPRep
 		MaxRetries:   3,
 		RetryBackoff: 500 * time.Millisecond,
 	}
+}
+
+func (r *HTTPReporter) currentToken() (string, error) {
+	if strings.TrimSpace(r.TokenFile) != "" {
+		raw, err := os.ReadFile(r.TokenFile)
+		if err != nil {
+			return "", fmt.Errorf("read auth token file %q: %w", r.TokenFile, err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return strings.TrimSpace(r.AuthToken), nil
 }
 
 // Report sends the hardware report for report.NodeName to maas-manager, retrying transient 5xx/network errors.
@@ -75,13 +95,21 @@ func (r *HTTPReporter) Report(ctx context.Context, report api.NodeHardwareReport
 			backoff *= 2
 		}
 
+		token, err := r.currentToken()
+		if err != nil {
+			return err
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			return fmt.Errorf("build hardware report request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if r.AuthToken != "" {
-			req.Header.Set("Authorization", "Bearer "+r.AuthToken)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if pod := strings.TrimSpace(r.AgentPodName); pod != "" {
+			req.Header.Set(HeaderAgentPodName, pod)
 		}
 
 		resp, err := r.Client.Do(req)

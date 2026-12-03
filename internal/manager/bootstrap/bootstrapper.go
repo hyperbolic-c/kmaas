@@ -41,6 +41,7 @@ type Config struct {
 	NodeSelector     map[string]string
 	FailOnInitError  bool
 	RequeueInterval  time.Duration
+	PassthroughMu    *sync.Mutex
 	GPUDetector      checker.GPUDetector
 	Clock            func() time.Time
 }
@@ -83,6 +84,9 @@ func New(client kubernetes.Interface, cfg Config) *Bootstrapper {
 	}
 	if cfg.RequeueInterval <= 0 {
 		cfg.RequeueInterval = 3 * time.Second
+	}
+	if cfg.PassthroughMu == nil {
+		cfg.PassthroughMu = &sync.Mutex{}
 	}
 	if len(cfg.NodeSelector) > 0 {
 		copied := make(map[string]string, len(cfg.NodeSelector))
@@ -233,7 +237,35 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 		}, nil
 	}
 
-	// Step 5: Install minimal ServiceAccount + default NVIDIA passthrough DaemonSet.
+	// Step 5: Serialize delete-intent re-check + DS creation with reconciler's delete-daemonset (H4).
+	b.cfg.PassthroughMu.Lock()
+	defer b.cfg.PassthroughMu.Unlock()
+
+	if stateAfterLock, cmErr := b.getBootstrapStateConfigMap(ctx); cmErr != nil {
+		return Result{
+			Status: b.status(
+				b.cfg.Image,
+				false,
+				api.PassthroughPhaseFailed,
+				api.ReasonBootstrapError,
+				0, 0,
+				fmt.Sprintf("failed to re-check %s state configmap: %v", manifests.PassthroughStateConfigMapName, cmErr),
+			),
+		}, cmErr
+	} else if stateAfterLock != nil && stateAfterLock.Data[manifests.StateKeyPassthroughDeleted] == "true" {
+		return Result{
+			Status: b.status(
+				b.cfg.Image,
+				true,
+				api.PassthroughPhaseSkipped,
+				api.ReasonVGPUOnlyCluster,
+				0, 0,
+				fmt.Sprintf("passthrough device plugin %s was intentionally removed; skipping recreation", b.cfg.DaemonSetName),
+			),
+		}, nil
+	}
+
+	// Install minimal ServiceAccount + default NVIDIA passthrough DaemonSet.
 	if err := b.ensureServiceAccount(ctx); err != nil {
 		return Result{
 			Status: b.status(

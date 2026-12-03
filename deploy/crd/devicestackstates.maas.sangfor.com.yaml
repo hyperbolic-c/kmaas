@@ -37,12 +37,15 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
+          required:
+            - spec
           properties:
             spec:
               type: object
               properties:
                 nodeName:
                   type: string
+                  minLength: 1
                 clusterId:
                   type: string
                 desiredProfiles:
@@ -58,9 +61,17 @@ spec:
               properties:
                 phase:
                   type: string
+                  enum:
+                    - Pending
+                    - Reconciling
+                    - Ready
+                    - Degraded
+                    - Unsupported
+                    - Failed
                 observedGeneration:
                   type: integer
                   format: int64
+                  minimum: 0
                 profilesSummary:
                   type: string
                 componentsSummary:
@@ -81,8 +92,19 @@ spec:
                       type: string
                     nodeName:
                       type: string
+                      minLength: 1
+                    nodeUid:
+                      type: string
+                    reportSeq:
+                      type: integer
+                      format: int64
+                      minimum: 0
                     arch:
                       type: string
+                      enum:
+                        - x86
+                        - arm
+                        - c86
                     rawArch:
                       type: string
                     cpuVendor:
@@ -100,9 +122,13 @@ spec:
                       type: array
                       items:
                         type: object
+                        required:
+                          - vendor
+                          - count
                         properties:
                           vendor:
                             type: string
+                            minLength: 1
                           pciVendorId:
                             type: string
                           pciDeviceId:
@@ -115,6 +141,7 @@ spec:
                             type: string
                           count:
                             type: integer
+                            minimum: 0
                           driverVersion:
                             type: string
                           deviceNodes:

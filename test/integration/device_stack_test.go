@@ -14,15 +14,20 @@ import (
 	"github.com/sangfor/maas/internal/agent/collector"
 	agentreporter "github.com/sangfor/maas/internal/agent/reporter"
 	"github.com/sangfor/maas/internal/manager"
+	"github.com/sangfor/maas/internal/manager/checker"
 	"github.com/sangfor/maas/internal/manager/devicestack"
 	"github.com/sangfor/maas/internal/manager/manifests"
 	"github.com/sangfor/maas/pkg/apis/maas/v1alpha1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func seedSyntheticHost(t *testing.T, cpuInfo string, pciVendor, pciDevice, pciClass string) (string, string, string) {
@@ -50,8 +55,9 @@ func seedSyntheticHost(t *testing.T, cpuInfo string, pciVendor, pciDevice, pciCl
 func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	const (
-		clusterID = "hetero-cluster-1"
-		mgrToken  = "hetero-manager-token"
+		clusterID  = "hetero-cluster-1"
+		mgrToken   = "hetero-manager-admin-token"
+		agentToken = "hetero-agent-report-token"
 	)
 
 	nodes := []struct {
@@ -63,23 +69,36 @@ func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 		pciClass    string
 		wantProfile string
 		wantDS      string
-		podLabelKey string
-		podLabelVal string
+		isNvidia    bool
 	}{
-		{"x86-nv-1", "amd64", "vendor_id\t: GenuineIntel\n", "0x10de", "0x20b2", "0x030200", "x86-nvidia", manifests.PassthroughDaemonSetName, manifests.PassthroughPodLabelKey, manifests.PassthroughPodLabelValue},
-		{"arm-asc-1", "arm64", "CPU implementer\t: 0x48\n", "0x19e5", "0xd802", "0x120000", "arm-ascend", "ascend-device-plugin-daemonset", "app.kubernetes.io/name", "ascend-device-plugin-daemonset"},
-		{"arm-ilu-1", "arm64", "CPU implementer\t: 0x41\n", "0x1e3e", "0x0001", "0x030200", "arm-iluvatar", "iluvatar-device-plugin-arm", "app.kubernetes.io/name", "iluvatar-device-plugin-arm"},
-		{"c86-hyg-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1d94", "0x53b7", "0x038000", "c86-hygon", "hygon-dcu-device-plugin", "app.kubernetes.io/name", "hygon-dcu-device-plugin"},
-		{"c86-klx-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1d22", "0x3684", "0x120000", "c86-kunlunxin", "kunlunxin-device-plugin", "app.kubernetes.io/name", "kunlunxin-device-plugin"},
-		{"c86-ilu-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1e3e", "0x0002", "0x030200", "c86-iluvatar", "iluvatar-device-plugin-c86", "app.kubernetes.io/name", "iluvatar-device-plugin-c86"},
-		{"c86-mtx-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x9999", "0x4000", "0x030200", "c86-metax", "metax-device-plugin", "app.kubernetes.io/name", "metax-device-plugin"},
+		{"c86-klx-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1d22", "0x3684", "0x078000", "c86-kunlunxin", "kunlunxin-device-plugin", false},
+		{"x86-nv-1", "amd64", "vendor_id\t: GenuineIntel\n", "0x10de", "0x20b2", "0x030200", "x86-nvidia", manifests.PassthroughDaemonSetName, true},
+		{"arm-asc-1", "arm64", "CPU implementer\t: 0x48\n", "0x19e5", "0xd802", "0x120000", "arm-ascend", "ascend-device-plugin-daemonset", false},
+		{"arm-ilu-1", "arm64", "CPU implementer\t: 0x41\n", "0x1e3e", "0x0001", "0x030200", "arm-iluvatar", "iluvatar-device-plugin-arm", false},
+		{"c86-hyg-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1d94", "0x53b7", "0x038000", "c86-hygon", "hygon-dcu-device-plugin", false},
+		{"c86-ilu-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x1e3e", "0x0002", "0x030200", "c86-iluvatar", "iluvatar-device-plugin-c86", false},
+		{"c86-mtx-1", "amd64", "vendor_id\t: HygonGenuine\n", "0x9999", "0x4000", "0x030200", "c86-metax", "metax-device-plugin", false},
 	}
 
 	var k8sObjs []runtime.Object
 	for _, n := range nodes {
-		k8sObjs = append(k8sObjs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n.name}})
+		k8sObjs = append(k8sObjs, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: n.name, UID: types.UID("node-uid-" + n.name)},
+			Status:     corev1.NodeStatus{Allocatable: corev1.ResourceList{}},
+		})
 	}
 	kubeClient := fake.NewSimpleClientset(k8sObjs...)
+	kubeClient.PrependReactor("create", "daemonsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca := action.(k8stesting.CreateAction)
+		ds := ca.GetObject().(*appsv1.DaemonSet).DeepCopy()
+		if ds.UID == "" {
+			ds.UID = types.UID("ds-uid-" + ds.Name)
+		}
+		if err := kubeClient.Tracker().Add(ds); err != nil {
+			return true, nil, err
+		}
+		return true, ds, nil
+	})
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 		v1alpha1.DeviceStackStateGVR: "DeviceStackStateList",
@@ -98,13 +117,14 @@ func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 	}()
 
 	mgrServer := httptest.NewServer(manager.NewServer(nil, manager.ServerConfig{
-		ClusterID:   clusterID,
-		AuthToken:   mgrToken,
-		DeviceStack: dsCtrl,
+		ClusterID:      clusterID,
+		AuthToken:      mgrToken,
+		AgentAuthToken: agentToken,
+		DeviceStack:    dsCtrl,
 	}).Handler())
 	defer mgrServer.Close()
 
-	rep := agentreporter.NewHTTPReporter(mgrServer.URL, mgrToken, mgrServer.Client())
+	rep := agentreporter.NewHTTPReporter(mgrServer.URL, agentToken, mgrServer.Client())
 
 	// 1. Simulate maas-agent collecting & reporting hardware on all 7 heterogeneous nodes.
 	for _, n := range nodes {
@@ -153,11 +173,24 @@ func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 			t.Fatalf("%s expected DaemonSet %q created: %v", n.name, n.wantDS, err)
 		}
 
+		isCtrl := true
+		podLabels := make(map[string]string, len(ds.Spec.Template.Labels))
+		for k, v := range ds.Spec.Template.Labels {
+			podLabels[k] = v
+		}
+		podAnns := make(map[string]string, len(ds.Spec.Template.Annotations))
+		for k, v := range ds.Spec.Template.Annotations {
+			podAnns[k] = v
+		}
 		_, err = kubeClient.CoreV1().Pods(manifests.DefaultPluginNamespace).Create(ctx, &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      n.wantDS + "-" + n.name,
-				Namespace: manifests.DefaultPluginNamespace,
-				Labels:    map[string]string{n.podLabelKey: n.podLabelVal},
+				Name:        n.wantDS + "-" + n.name,
+				Namespace:   manifests.DefaultPluginNamespace,
+				Labels:      podLabels,
+				Annotations: podAnns,
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "apps/v1", Kind: "DaemonSet", Name: ds.Name, UID: ds.UID, Controller: &isCtrl},
+				},
 			},
 			Spec: corev1.PodSpec{
 				NodeName:   n.name,
@@ -170,6 +203,11 @@ func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 		}, metav1.CreateOptions{})
 		if err != nil {
 			t.Fatalf("%s create ready pod: %v", n.name, err)
+		}
+		if n.isNvidia {
+			nodeObj, _ := kubeClient.CoreV1().Nodes().Get(ctx, n.name, metav1.GetOptions{})
+			nodeObj.Status.Allocatable[checker.ResourceNvidiaGPU] = resource.MustParse("2")
+			_, _ = kubeClient.CoreV1().Nodes().UpdateStatus(ctx, nodeObj, metav1.UpdateOptions{})
 		}
 
 		st := waitStatePhase(n.name, v1alpha1.DeviceStackPhaseReady)
@@ -217,9 +255,10 @@ func TestEndToEndAgentToManagerDeviceStackAndHotReload(t *testing.T) {
 		t.Fatalf("expected hot-reloaded hygon image %s, got %s", newHygonImg, dsAfter.Spec.Template.Spec.Containers[0].Image)
 	}
 
-	// Simulate pod rolled over to new image -> CRD returns to Ready with new image.
+	// Simulate pod rolled over to new image + new config hash annotation -> CRD returns to Ready with new image.
 	pod, _ := kubeClient.CoreV1().Pods(manifests.DefaultPluginNamespace).Get(ctx, "hygon-dcu-device-plugin-c86-hyg-1", metav1.GetOptions{})
 	pod.Spec.Containers[0].Image = newHygonImg
+	pod.Annotations[devicestack.AnnotationComponentConfigHash] = dsAfter.Spec.Template.Annotations[devicestack.AnnotationComponentConfigHash]
 	_, _ = kubeClient.CoreV1().Pods(manifests.DefaultPluginNamespace).Update(ctx, pod, metav1.UpdateOptions{})
 
 	stAfter := waitStatePhase("c86-hyg-1", v1alpha1.DeviceStackPhaseReady)

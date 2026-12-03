@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,7 +48,11 @@ func main() {
 		listenAddr                = flag.String("listen-addr", envOrDefault("MAAS_MANAGER_LISTEN_ADDR", ":8081"), "HTTP listen address")
 		clusterID                 = flag.String("cluster-id", envOrDefault("MAAS_CLUSTER_ID", ""), "Cluster identifier")
 		controllerURL             = flag.String("controller-url", envOrDefault("MAAS_CONTROLLER_URL", ""), "maas-controller base URL for status callbacks")
-		authToken                 = flag.String("auth-token", envOrDefault("MAAS_AUTH_TOKEN", ""), "Bearer token for authenticating inbound requests (prefer MAAS_AUTH_TOKEN env)")
+		authToken                 = flag.String("auth-token", envOrDefault("MAAS_AUTH_TOKEN", ""), "Bearer token for authenticating admin API requests (prefer MAAS_AUTH_TOKEN env)")
+		agentAuthToken            = flag.String("agent-auth-token", envOrDefault("MAAS_AGENT_AUTH_TOKEN", ""), "Optional dedicated Bearer token for maas-agent hardware reports (never authorizes admin routes)")
+		agentNamespace            = flag.String("agent-namespace", envOrDefault("MAAS_AGENT_NAMESPACE", manager.DefaultAgentNamespace), "Namespace where maas-agent DaemonSet runs for TokenReview node binding")
+		agentServiceAccount       = flag.String("agent-service-account", envOrDefault("MAAS_AGENT_SERVICE_ACCOUNT", manager.DefaultAgentServiceAccount), "ServiceAccount name of maas-agent for TokenReview authentication")
+		agentTokenAudience        = flag.String("agent-token-audience", envOrDefault("MAAS_AGENT_TOKEN_AUDIENCE", manager.DefaultAgentAudience), "Expected audience for projected maas-agent ServiceAccount tokens")
 		callbackToken             = flag.String("callback-token", envOrDefault("MAAS_CALLBACK_TOKEN", ""), "Bearer token for outbound controller callbacks (defaults to MAAS_AUTH_TOKEN)")
 		allowInsecureNoAuth       = flag.Bool("allow-insecure-no-auth", false, "Explicitly allow running without an inbound Bearer token (development only)")
 		kubeconfig                = flag.String("kubeconfig", envOrDefault("KUBECONFIG", ""), "Path to kubeconfig (uses in-cluster config when empty)")
@@ -111,12 +116,16 @@ func main() {
 
 	reporter := manager.NewHTTPStatusReporter(*controllerURL, outboundToken, nil)
 
+	// Shared mutex serializing canonical nvidia-device-plugin-daemonset create vs delete-daemonset (H4).
+	passthroughMu := &sync.Mutex{}
+
 	rec := reconciler.New(kubeClient, reconciler.Config{
 		Namespace:        *pluginNamespace,
 		VolcanoImage:     *volcanoImage,
 		RuntimeClassName: *runtimeClass,
 		RequeueInterval:  *requeueInterval,
 		SwitchTimeout:    *switchTimeout,
+		PassthroughMu:    passthroughMu,
 	})
 	worker := reconciler.NewWorker(rec, func(ctx context.Context, st api.SwitchStatus) {
 		if err := reporter.Report(ctx, st); err != nil {
@@ -144,6 +153,7 @@ func main() {
 		NodeSelector:     parsedNodeSelector,
 		FailOnInitError:  *passthroughFailOnInitErr,
 		RequeueInterval:  *requeueInterval,
+		PassthroughMu:    passthroughMu,
 	})
 	bootstrapRunner := bootstrap.NewRunner(passthroughBootstrapper, func(ctx context.Context, st api.PassthroughBootstrapStatus) error {
 		log.Printf("[maas-manager] passthrough bootstrap status: seq=%d phase=%s reason=%s managed=%v message=%q",
@@ -153,16 +163,21 @@ func main() {
 
 	var deviceStackCtrl *devicestack.Controller
 	if *enableDeviceStack {
+		allowNvidia := *installDefaultPassthrough
 		stateClient := devicestack.NewDynamicStateClient(dynClient, *deviceStackStateNS)
 		dsRec := devicestack.NewReconciler(kubeClient, stateClient, devicestack.Config{
-			ClusterID:          *clusterID,
-			ConfigNamespace:    *deviceStackConfigNS,
-			ConfigMapName:      *deviceStackConfigName,
-			StateNamespace:     *deviceStackStateNS,
-			PluginNamespace:    *pluginNamespace,
-			NvidiaImage:        *passthroughImage,
-			NvidiaRuntimeClass: effectivePassthroughRC,
-			RequeueInterval:    *requeueInterval,
+			ClusterID:                     *clusterID,
+			ConfigNamespace:               *deviceStackConfigNS,
+			ConfigMapName:                 *deviceStackConfigName,
+			StateNamespace:                *deviceStackStateNS,
+			PluginNamespace:               *pluginNamespace,
+			NvidiaImage:                   *passthroughImage,
+			NvidiaRuntimeClass:            effectivePassthroughRC,
+			AllowNvidiaPassthroughInstall: &allowNvidia,
+			PassthroughNodeSelector:       parsedNodeSelector,
+			PassthroughFailOnInitError:    *passthroughFailOnInitErr,
+			PassthroughMu:                 passthroughMu,
+			RequeueInterval:               *requeueInterval,
 		})
 		deviceStackCtrl = devicestack.NewController(kubeClient, dsRec)
 	}
@@ -177,9 +192,13 @@ func main() {
 		go deviceStackCtrl.Run(ctx)
 	}
 
+	agentAuthenticator := manager.NewKubeAgentAuthenticator(kubeClient, *agentNamespace, *agentServiceAccount, *agentTokenAudience)
+
 	srv := manager.NewServer(worker, manager.ServerConfig{
 		ClusterID:            *clusterID,
 		AuthToken:            *authToken,
+		AgentAuthToken:       *agentAuthToken,
+		AgentAuthenticator:   agentAuthenticator,
 		PluginUpgrader:       upgradeCtrl,
 		PassthroughBootstrap: bootstrapRunner,
 		DeviceStack:          deviceStackCtrl,

@@ -1,3 +1,10 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: maas-agent
+  namespace: maas-system
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -18,8 +25,16 @@ spec:
       labels:
         app: maas-agent
     spec:
+      serviceAccountName: maas-agent
       automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
       priorityClassName: system-node-critical
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
       tolerations:
         - operator: Exists
       containers:
@@ -30,22 +45,23 @@ spec:
             - --proc-root=/host/proc
             - --sysfs-root=/host/sys
             - --dev-root=/host/dev
-            - --etc-root=/host/etc
+            - --os-release-path=/host/os-release
+            - --auth-token-file=/var/run/secrets/maas-agent/token
             - --report-interval=60s
           env:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: MAAS_CLUSTER_ID
               value: gpu-cluster-1
+            # Use TLS-terminated endpoint (e.g. service mesh mTLS or internal Ingress) in production.
             - name: MAAS_MANAGER_URL
-              value: http://maas-manager.maas-system.svc:8081
-            - name: MAAS_AUTH_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: maas-manager-auth
-                  key: token
+              value: https://maas-manager.maas-system.svc:8081
           resources:
             requests:
               cpu: 20m
@@ -59,32 +75,57 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: host-proc
-              mountPath: /host/proc
+            - name: agent-token
+              mountPath: /var/run/secrets/maas-agent
               readOnly: true
-            - name: host-sys
-              mountPath: /host/sys
+            - name: host-cpuinfo
+              mountPath: /host/proc/cpuinfo
+              readOnly: true
+            - name: host-osrelease
+              mountPath: /host/proc/sys/kernel/osrelease
+              readOnly: true
+            - name: host-sys-pci
+              mountPath: /host/sys/bus/pci
+              readOnly: true
+            - name: host-sys-devices
+              mountPath: /host/sys/devices
+              readOnly: true
+            - name: host-os-release
+              mountPath: /host/os-release
               readOnly: true
             - name: host-dev
               mountPath: /host/dev
               readOnly: true
-            - name: host-etc
-              mountPath: /host/etc
-              readOnly: true
       volumes:
-        - name: host-proc
+        # Short-lived, audience-bound projected SA token validated via TokenReview and bound to spec.nodeName.
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: maas-manager
+                  expirationSeconds: 3600
+                  path: token
+        - name: host-cpuinfo
           hostPath:
-            path: /proc
-            type: Directory
-        - name: host-sys
+            path: /proc/cpuinfo
+            type: File
+        - name: host-osrelease
           hostPath:
-            path: /sys
+            path: /proc/sys/kernel/osrelease
+            type: File
+        - name: host-sys-pci
+          hostPath:
+            path: /sys/bus/pci
             type: Directory
+        - name: host-sys-devices
+          hostPath:
+            path: /sys/devices
+            type: Directory
+        - name: host-os-release
+          hostPath:
+            path: /etc/os-release
+            type: FileOrCreate
         - name: host-dev
           hostPath:
             path: /dev
-            type: Directory
-        - name: host-etc
-          hostPath:
-            path: /etc
             type: Directory

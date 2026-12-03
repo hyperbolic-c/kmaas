@@ -58,9 +58,27 @@ func TestDeviceStackStateUnstructuredRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected GVK: %s %s", u.GetAPIVersion(), u.GetKind())
 	}
 
-	got, err := FromUnstructured(u)
+	// Verify ToUnstructured preserves int64 types (L1).
+	orig.Status.ObservedGeneration = (1 << 53) + 5
+	uInt, err := ToUnstructured(orig)
+	if err != nil {
+		t.Fatalf("ToUnstructured big int failed: %v", err)
+	}
+	statusMap := uInt.Object["status"].(map[string]any)
+	obsGen, ok := statusMap["observedGeneration"].(int64)
+	if !ok || obsGen != (1<<53)+5 {
+		t.Fatalf("expected int64 observedGeneration %d, got %T (%v)", int64((1<<53)+5), statusMap["observedGeneration"], statusMap["observedGeneration"])
+	}
+
+	got, err := FromUnstructured(uInt)
 	if err != nil {
 		t.Fatalf("FromUnstructured failed: %v", err)
+	}
+	if got.Status.ObservedGeneration != (1<<53)+5 {
+		t.Fatalf("int64 precision lost across round-trip: got %d", got.Status.ObservedGeneration)
+	}
+	if got.Status.LastReconcileTime == nil || !got.Status.LastReconcileTime.Time.Equal(now.Time) {
+		t.Fatalf("timestamp mismatch: got %v want %v", got.Status.LastReconcileTime, now)
 	}
 	if got.Name != orig.Name || got.Spec.ConfigHash != "abcd1234" || got.Status.Phase != DeviceStackPhaseReady {
 		t.Fatalf("round-trip mismatch: %+v", got)

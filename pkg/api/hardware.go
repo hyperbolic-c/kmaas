@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -81,6 +83,8 @@ type AcceleratorDevice struct {
 type NodeHardwareReport struct {
 	ClusterID     string              `json:"clusterId,omitempty"`
 	NodeName      string              `json:"nodeName"`
+	NodeUID       string              `json:"nodeUid,omitempty"`
+	ReportSeq     uint64              `json:"reportSeq,omitempty"`
 	Arch          CPUArch             `json:"arch"`
 	RawArch       string              `json:"rawArch,omitempty"`
 	CPUVendor     string              `json:"cpuVendor,omitempty"`
@@ -91,17 +95,25 @@ type NodeHardwareReport struct {
 	ReportedAt    time.Time           `json:"reportedAt"`
 }
 
-// Validate checks that the hardware report has valid node identity, architecture, and device entries.
+// Validate checks that the hardware report has valid K8s node identity, architecture, and device entries.
 func (r NodeHardwareReport) Validate() error {
-	if strings.TrimSpace(r.NodeName) == "" {
+	name := strings.TrimSpace(r.NodeName)
+	if name == "" {
 		return errors.New("nodeName is required")
+	}
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return fmt.Errorf("invalid nodeName %q: %s", name, strings.Join(errs, "; "))
 	}
 	if !r.Arch.IsValid() {
 		return fmt.Errorf("invalid arch %q: must be x86, arm, or c86", r.Arch)
 	}
 	for i, d := range r.Devices {
-		if strings.TrimSpace(string(d.Vendor)) == "" {
+		vendor := strings.TrimSpace(string(d.Vendor))
+		if vendor == "" {
 			return fmt.Errorf("devices[%d].vendor is required", i)
+		}
+		if errs := validation.IsValidLabelValue(vendor); len(errs) > 0 {
+			return fmt.Errorf("devices[%d].vendor %q is not a valid label value: %s", i, vendor, strings.Join(errs, "; "))
 		}
 		if d.Count < 0 {
 			return fmt.Errorf("devices[%d].count must be non-negative", i)

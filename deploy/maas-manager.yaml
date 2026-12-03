@@ -27,6 +27,10 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # Required for validating node-bound projected maas-agent ServiceAccount tokens via TokenReview.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -74,6 +78,8 @@ roleRef:
   name: maas-manager-plugin-admin
 ---
 # Namespace-scoped permissions in maas-system for maas-device-stack-config ConfigMap and DeviceStackState CRD.
+# SECURITY NOTE: Write access to maas-system/maas-device-stack-config controls privileged device plugin
+# DaemonSets in kube-system; restrict edit permissions on maas-system ConfigMaps strictly to cluster admins.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -85,7 +91,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: ["maas.sangfor.com"]
     resources: ["devicestackstates"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["maas.sangfor.com"]
     resources: ["devicestackstates/status"]
     verbs: ["get", "update", "patch"]
@@ -174,7 +180,7 @@ spec:
               drop: ["ALL"]
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10

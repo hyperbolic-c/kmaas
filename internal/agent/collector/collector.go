@@ -2,12 +2,14 @@ package collector
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sangfor/maas/pkg/api"
@@ -31,23 +33,43 @@ var pciVendorMap = map[string]api.AcceleratorVendor{
 	PCIVendorMetaX:     api.VendorMetaX,
 }
 
+// Known Huawei HiBMC onboard VGA PCI device IDs (drivers/gpu/drm/hisilicon/hibmc)
+// which share vendor 0x19e5 and class 0x030000 and must NEVER be classified as Ascend NPUs.
+var huaweiBMCDeviceIDs = map[string]struct{}{
+	"0x1710": {},
+	"0x1711": {},
+}
+
+// Known Huawei Ascend NPU PCI device IDs (310/310P/910/910B/910C families).
+var huaweiAscendDeviceIDs = map[string]struct{}{
+	"0xd100": {},
+	"0xd105": {},
+	"0xd500": {},
+	"0xd801": {},
+	"0xd802": {},
+	"0xd803": {},
+}
+
 // Config configures host paths and optional overrides for hardware collection.
 type Config struct {
-	ClusterID    string
-	NodeName     string
-	ProcRoot     string
-	SysfsRoot    string
-	DevRoot      string
-	EtcRoot      string
-	RawArch      string
-	ArchOverride api.CPUArch
-	Clock        func() time.Time
+	ClusterID         string
+	NodeName          string
+	ProcRoot          string
+	SysfsRoot         string
+	DevRoot           string
+	EtcRoot           string
+	OSReleasePath     string
+	RawArch           string
+	ArchOverride      api.CPUArch
+	RequireCharDevice *bool
+	Clock             func() time.Time
 }
 
 // Collector inspects Linux procfs, sysfs PCI bus, and /dev entries to produce a NodeHardwareReport.
 type Collector struct {
 	cfg Config
 	now func() time.Time
+	seq atomic.Uint64
 }
 
 // New constructs a Collector with standard Linux defaults.
@@ -75,20 +97,33 @@ func New(cfg Config) *Collector {
 }
 
 // Collect gathers CPU architecture, OS/kernel metadata, and accelerator devices on the current node.
+// Read/permission errors on required host files are surfaced as errors rather than silently emitting
+// an incomplete empty report that could strip valid node labels.
 func (c *Collector) Collect() (api.NodeHardwareReport, error) {
-	cpuVendor, cpuModel := c.readCPUInfo()
-	arch, err := c.resolveArch(cpuVendor, cpuModel)
+	cpuVendor, cpuModel, cpuErr := c.readCPUInfo()
+	arch, err := c.resolveArch(cpuVendor, cpuModel, cpuErr)
 	if err != nil {
 		return api.NodeHardwareReport{}, err
 	}
 
-	devNodesByVendor := c.scanDevNodes()
-	devices := c.scanPCIDevices(devNodesByVendor)
-	devices = mergeDevFallbackDevices(devices, devNodesByVendor)
+	devNodesByVendor, devErr := c.scanDevNodes()
+	devices, pciAvailable, err := c.scanPCIDevices(devNodesByVendor)
+	if err != nil {
+		return api.NodeHardwareReport{}, err
+	}
+	if !pciAvailable {
+		if devErr != nil {
+			return api.NodeHardwareReport{}, fmt.Errorf("neither PCI sysfs nor devfs could be enumerated: %w", devErr)
+		}
+		// Only fall back to /dev enumeration when PCI sysfs is absent; never merge stale
+		// /dev nodes when PCI sysfs was cleanly enumerated (prevents ghost unplugged cards).
+		devices = buildDevFallbackDevices(devNodesByVendor)
+	}
 
 	rep := api.NodeHardwareReport{
 		ClusterID:     c.cfg.ClusterID,
 		NodeName:      c.cfg.NodeName,
+		ReportSeq:     c.seq.Add(1),
 		Arch:          arch,
 		RawArch:       c.cfg.RawArch,
 		CPUVendor:     cpuVendor,
@@ -104,7 +139,7 @@ func (c *Collector) Collect() (api.NodeHardwareReport, error) {
 	return rep, nil
 }
 
-func (c *Collector) resolveArch(cpuVendor, cpuModel string) (api.CPUArch, error) {
+func (c *Collector) resolveArch(cpuVendor, cpuModel string, cpuErr error) (api.CPUArch, error) {
 	if c.cfg.ArchOverride != "" {
 		if !c.cfg.ArchOverride.IsValid() {
 			return "", fmt.Errorf("invalid arch override %q", c.cfg.ArchOverride)
@@ -116,6 +151,10 @@ func (c *Collector) resolveArch(cpuVendor, cpuModel string) (api.CPUArch, error)
 	case "arm64", "aarch64":
 		return api.CPUArchARM, nil
 	case "amd64", "x86_64":
+		// On amd64/x86_64, /proc/cpuinfo is required to reliably distinguish Hygon (c86) from x86.
+		if cpuErr != nil {
+			return "", fmt.Errorf("cannot classify x86 vs c86 without readable cpuinfo: %w", cpuErr)
+		}
 		if strings.EqualFold(strings.TrimSpace(cpuVendor), "HygonGenuine") ||
 			strings.Contains(strings.ToLower(cpuModel), "hygon") {
 			return api.CPUArchC86, nil
@@ -126,10 +165,10 @@ func (c *Collector) resolveArch(cpuVendor, cpuModel string) (api.CPUArch, error)
 	}
 }
 
-func (c *Collector) readCPUInfo() (vendor, model string) {
+func (c *Collector) readCPUInfo() (vendor, model string, err error) {
 	f, err := os.Open(filepath.Join(c.cfg.ProcRoot, "cpuinfo"))
 	if err != nil {
-		return "", ""
+		return "", "", err
 	}
 	defer f.Close()
 
@@ -156,22 +195,35 @@ func (c *Collector) readCPUInfo() (vendor, model string) {
 			break
 		}
 	}
-	return vendor, model
+	if scanErr := scanner.Err(); scanErr != nil {
+		return "", "", scanErr
+	}
+	return vendor, model, nil
 }
 
 func (c *Collector) readOSPrettyName() string {
-	f, err := os.Open(filepath.Join(c.cfg.EtcRoot, "os-release"))
-	if err != nil {
-		return ""
+	paths := []string{}
+	if strings.TrimSpace(c.cfg.OSReleasePath) != "" {
+		paths = append(paths, c.cfg.OSReleasePath)
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "PRETTY_NAME=") {
-			return strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"'`)
+	paths = append(paths,
+		filepath.Join(c.cfg.EtcRoot, "os-release"),
+		"/usr/lib/os-release",
+	)
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
 		}
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if strings.HasPrefix(line, "PRETTY_NAME=") {
+				_ = f.Close()
+				return strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"'`)
+			}
+		}
+		_ = f.Close()
 	}
 	return ""
 }
@@ -184,11 +236,14 @@ func (c *Collector) readKernelVersion() string {
 	return ""
 }
 
-func (c *Collector) scanPCIDevices(devNodesByVendor map[api.AcceleratorVendor][]string) []api.AcceleratorDevice {
+func (c *Collector) scanPCIDevices(devNodesByVendor map[api.AcceleratorVendor][]string) ([]api.AcceleratorDevice, bool, error) {
 	pciDir := filepath.Join(c.cfg.SysfsRoot, "bus", "pci", "devices")
 	entries, err := os.ReadDir(pciDir)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read PCI sysfs directory %s: %w", pciDir, err)
 	}
 
 	type groupKey struct {
@@ -202,15 +257,24 @@ func (c *Collector) scanPCIDevices(devNodesByVendor map[api.AcceleratorVendor][]
 	for _, entry := range entries {
 		addr := entry.Name()
 		devPath := filepath.Join(pciDir, addr)
-		vendorHex := readTrimmedLower(filepath.Join(devPath, "vendor"))
-		classHex := readTrimmedLower(filepath.Join(devPath, "class"))
-		deviceHex := readTrimmedLower(filepath.Join(devPath, "device"))
-
-		vendor, ok := pciVendorMap[vendorHex]
-		if !ok {
-			continue
+		vendorHex, vErr := readTrimmedLower(filepath.Join(devPath, "vendor"))
+		if vErr != nil {
+			if errors.Is(vErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, true, fmt.Errorf("read PCI vendor for %s: %w", addr, vErr)
 		}
-		if !isAcceleratorPCIClass(classHex) {
+		classHex, cErr := readTrimmedLower(filepath.Join(devPath, "class"))
+		if cErr != nil {
+			if errors.Is(cErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, true, fmt.Errorf("read PCI class for %s: %w", addr, cErr)
+		}
+		deviceHex, _ := readTrimmedLower(filepath.Join(devPath, "device"))
+
+		vendor, ok := classifyPCIAccelerator(vendorHex, deviceHex, classHex)
+		if !ok {
 			continue
 		}
 
@@ -255,25 +319,77 @@ func (c *Collector) scanPCIDevices(devNodesByVendor map[api.AcceleratorVendor][]
 		}
 		return out[i].PCIAddress < out[j].PCIAddress
 	})
-	return out
+	return out, true, nil
 }
 
-// isAcceleratorPCIClass accepts PCI Display controllers (0x03xxxx: VGA/3D/Display)
-// and Processing accelerators (0x12xxxx), filtering out NICs (0x02), storage (0x01),
-// bridges (0x06), and CPU security/PSP devices (0x10) sharing the same vendor ID.
-func isAcceleratorPCIClass(classHex string) bool {
-	return strings.HasPrefix(classHex, "0x03") || strings.HasPrefix(classHex, "0x12")
-}
-
-func (c *Collector) scanDevNodes() map[api.AcceleratorVendor][]string {
-	entries, err := os.ReadDir(c.cfg.DevRoot)
-	if err != nil {
-		return nil
+// classifyPCIAccelerator applies vendor-specific PCI device ID and class rules to avoid
+// both false positives (e.g., Huawei 19e5:1711 HiBMC VGA, Huawei NICs, Hygon CPU bridges/PSP)
+// and false negatives (e.g., driverless Kunlunxin cards exposing PCI class 0x0780xx).
+func classifyPCIAccelerator(vendorHex, deviceHex, classHex string) (api.AcceleratorVendor, bool) {
+	vendor, ok := pciVendorMap[vendorHex]
+	if !ok {
+		return "", false
 	}
 
+	switch vendor {
+	case api.VendorAscend:
+		// Never match Huawei HiBMC onboard VGA (19e5:1710 / 19e5:1711).
+		if _, isBMC := huaweiBMCDeviceIDs[deviceHex]; isBMC {
+			return "", false
+		}
+		if strings.HasPrefix(classHex, "0x12") {
+			return api.VendorAscend, true
+		}
+		if _, knownAscend := huaweiAscendDeviceIDs[deviceHex]; knownAscend {
+			return api.VendorAscend, true
+		}
+		return "", false
+
+	case api.VendorKunlunxin:
+		// Kunlunxin XPU boards can report 0x12xxxx (processing accelerator), 0x03xxxx,
+		// or 0x0780xx (other communication controller on some R200/R300 SKUs prior to driver load).
+		if strings.HasPrefix(classHex, "0x12") ||
+			strings.HasPrefix(classHex, "0x03") ||
+			strings.HasPrefix(classHex, "0x0780") {
+			return api.VendorKunlunxin, true
+		}
+		return "", false
+
+	default:
+		// NVIDIA, Hygon DCU, Iluvatar, MetaX: Display/3D (0x03xxxx) or Processing accelerator (0x12xxxx).
+		if strings.HasPrefix(classHex, "0x03") || strings.HasPrefix(classHex, "0x12") {
+			return vendor, true
+		}
+		return "", false
+	}
+}
+
+func (c *Collector) requireCharDevice() bool {
+	if c.cfg.RequireCharDevice == nil {
+		return true
+	}
+	return *c.cfg.RequireCharDevice
+}
+
+func (c *Collector) scanDevNodes() (map[api.AcceleratorVendor][]string, error) {
+	entries, err := os.ReadDir(c.cfg.DevRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	requireChar := c.requireCharDevice()
 	out := make(map[api.AcceleratorVendor][]string)
 	for _, e := range entries {
 		name := e.Name()
+		if requireChar {
+			info, statErr := e.Info()
+			if statErr != nil || info.Mode()&os.ModeCharDevice == 0 {
+				continue
+			}
+		}
 		full := filepath.Join("/dev", name)
 		switch {
 		case name == "nvidiactl" || isIndexedDevice(name, "nvidia"):
@@ -293,23 +409,25 @@ func (c *Collector) scanDevNodes() map[api.AcceleratorVendor][]string {
 	for v := range out {
 		sort.Strings(out[v])
 	}
-	return out
+	return out, nil
 }
 
-func mergeDevFallbackDevices(pciDevices []api.AcceleratorDevice, devNodes map[api.AcceleratorVendor][]string) []api.AcceleratorDevice {
+func buildDevFallbackDevices(devNodes map[api.AcceleratorVendor][]string) []api.AcceleratorDevice {
 	if len(devNodes) == 0 {
-		return pciDevices
+		return nil
 	}
-	seenVendor := make(map[api.AcceleratorVendor]struct{}, len(pciDevices))
-	for _, d := range pciDevices {
-		seenVendor[d.Vendor] = struct{}{}
-	}
-	out := append([]api.AcceleratorDevice(nil), pciDevices...)
+	var out []api.AcceleratorDevice
 	for vendor, nodes := range devNodes {
-		if _, ok := seenVendor[vendor]; ok {
-			continue
-		}
 		cardCount := countIndexedCards(nodes, vendor)
+		if cardCount == 0 && vendor == api.VendorHygon {
+			// /dev/mkfd is a Hygon-specific KFD control device; when PCI sysfs is absent, record count=1.
+			for _, n := range nodes {
+				if filepath.Base(n) == "mkfd" {
+					cardCount = 1
+					break
+				}
+			}
+		}
 		if cardCount == 0 {
 			continue
 		}
@@ -319,12 +437,7 @@ func mergeDevFallbackDevices(pciDevices []api.AcceleratorDevice, devNodes map[ap
 			DeviceNodes: append([]string(nil), nodes...),
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Vendor != out[j].Vendor {
-			return out[i].Vendor < out[j].Vendor
-		}
-		return out[i].PCIDeviceID < out[j].PCIDeviceID
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Vendor < out[j].Vendor })
 	return out
 }
 
@@ -366,10 +479,10 @@ func isIndexedDevice(name, prefix string) bool {
 	return true
 }
 
-func readTrimmedLower(path string) string {
+func readTrimmedLower(path string) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return strings.ToLower(strings.TrimSpace(string(raw)))
+	return strings.ToLower(strings.TrimSpace(string(raw))), nil
 }

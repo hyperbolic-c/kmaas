@@ -1,8 +1,10 @@
 package v1alpha1
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	"github.com/sangfor/maas/pkg/api"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -104,7 +106,8 @@ type ComponentState struct {
 	LastTransitionTime *metav1.Time   `json:"lastTransitionTime,omitempty"`
 }
 
-// ToUnstructured converts a typed DeviceStackState into an Unstructured object for dynamic.Interface.
+// ToUnstructured converts a typed DeviceStackState into an Unstructured object for dynamic.Interface
+// while preserving int64 integer types (avoiding float64 precision loss).
 func ToUnstructured(obj *DeviceStackState) (*unstructured.Unstructured, error) {
 	if obj == nil {
 		return nil, fmt.Errorf("DeviceStackState is nil")
@@ -120,11 +123,53 @@ func ToUnstructured(obj *DeviceStackState) (*unstructured.Unstructured, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal DeviceStackState: %w", err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("decode DeviceStackState map: %w", err)
 	}
-	return &unstructured.Unstructured{Object: m}, nil
+	normalized, err := normalizeUnstructuredNumbers(m)
+	if err != nil {
+		return nil, fmt.Errorf("normalize DeviceStackState numbers: %w", err)
+	}
+	return &unstructured.Unstructured{Object: normalized.(map[string]any)}, nil
+}
+
+func normalizeUnstructuredNumbers(v any) (any, error) {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			nv, err := normalizeUnstructuredNumbers(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = nv
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			nv, err := normalizeUnstructuredNumbers(val)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = nv
+		}
+		return out, nil
+	case json.Number:
+		if i64, err := strconv.ParseInt(x.String(), 10, 64); err == nil {
+			return i64, nil
+		}
+		f64, err := x.Float64()
+		if err != nil {
+			return nil, err
+		}
+		return f64, nil
+	default:
+		return v, nil
+	}
 }
 
 // FromUnstructured converts an Unstructured CRD object into a typed DeviceStackState.

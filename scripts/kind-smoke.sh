@@ -61,6 +61,7 @@ assert_can_i yes list pods --all-namespaces
 assert_can_i yes list daemonsets.apps --all-namespaces
 assert_can_i yes create clusterroles.rbac.authorization.k8s.io
 assert_can_i yes create clusterrolebindings.rbac.authorization.k8s.io
+assert_can_i yes create tokenreviews.authentication.k8s.io
 assert_can_i yes create daemonsets.apps -n kube-system
 assert_can_i yes delete daemonsets.apps -n kube-system
 assert_can_i yes create serviceaccounts -n kube-system
@@ -68,7 +69,7 @@ assert_can_i yes create configmaps -n kube-system
 assert_can_i yes delete pods -n kube-system
 assert_can_i yes create configmaps -n maas-system
 assert_can_i yes create devicestackstates.maas.sangfor.com -n maas-system
-assert_can_i yes update devicestackstates.maas.sangfor.com/status -n maas-system
+assert_can_i yes update devicestackstates.maas.sangfor.com --subresource=status -n maas-system
 
 # Denied permissions (least-privilege guards)
 assert_can_i no delete pods -n default
@@ -129,16 +130,38 @@ echo "[5/7] Starting maas-manager with real ServiceAccount kubeconfig and verify
   --cluster-id=kind-smoke \
   --controller-url=http://127.0.0.1:18080 \
   --auth-token=smoke-mgr-token \
+  --agent-auth-token=smoke-agent-token \
   --requeue-interval=1s >"${MGR_LOG}" 2>&1 &
 MGR_PID=$!
 
 for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1; then
+  if curl -fsS http://127.0.0.1:18081/readyz >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
 done
-curl -fsS http://127.0.0.1:18081/healthz >/dev/null
+curl -fsS http://127.0.0.1:18081/readyz >/dev/null
+
+# Verify C1 auth separation: agent token MUST be rejected with 401 on admin routes.
+ADMIN_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/api/v1/plugin-upgrade \
+  -H 'Authorization: Bearer smoke-agent-token' -H 'Content-Type: application/json' -d '{}')"
+if [[ "${ADMIN_CODE}" != "401" ]]; then
+  echo "Expected 401 when agent token calls admin route /api/v1/plugin-upgrade, got ${ADMIN_CODE}"
+  exit 1
+fi
+
+# Verify L3 CRD structural schema rejects DeviceStackState missing required spec.
+if kubectl apply --dry-run=server -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: maas.sangfor.com/v1alpha1
+kind: DeviceStackState
+metadata:
+  name: invalid-missing-spec
+  namespace: maas-system
+EOF
+then
+  echo "Expected API server to reject DeviceStackState missing spec"
+  exit 1
+fi
 
 # Wait for bootstrap to create ServiceAccount + DaemonSet on the real K8s API server.
 for _ in $(seq 1 30); do
@@ -190,7 +213,7 @@ printf '0x038000\n' > "${FAKE_HOST_DIR}/sys/bus/pci/devices/0000:08:00.0/class"
   --cluster-id=kind-smoke \
   --node-name="${NODE_NAME}" \
   --manager-url=http://127.0.0.1:18081 \
-  --auth-token=smoke-mgr-token \
+  --auth-token=smoke-agent-token \
   --proc-root="${FAKE_HOST_DIR}/proc" \
   --sysfs-root="${FAKE_HOST_DIR}/sys" \
   --dev-root="${FAKE_HOST_DIR}/dev" \

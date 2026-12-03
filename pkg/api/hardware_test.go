@@ -47,11 +47,13 @@ func TestNodeHardwareReportValidateAndProfiles(t *testing.T) {
 		t.Fatalf("unexpected round-trip report: %+v", decoded)
 	}
 
-	// Validation errors.
+	// Validation errors (including invalid K8s node names and label values).
 	badCases := []NodeHardwareReport{
 		{Arch: CPUArchX86},
+		{NodeName: "INVALID_NODE_NAME", Arch: CPUArchX86},
 		{NodeName: "n1", Arch: CPUArch("mips")},
 		{NodeName: "n1", Arch: CPUArchARM, Devices: []AcceleratorDevice{{Count: 1}}},
+		{NodeName: "n1", Arch: CPUArchARM, Devices: []AcceleratorDevice{{Vendor: AcceleratorVendor("bad vendor!"), Count: 1}}},
 		{NodeName: "n1", Arch: CPUArchARM, Devices: []AcceleratorDevice{{Vendor: VendorAscend, Count: -1}}},
 	}
 	for i, tc := range badCases {

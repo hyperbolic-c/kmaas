@@ -15,6 +15,7 @@ import (
 	"github.com/sangfor/maas/internal/manager/reconciler"
 	"github.com/sangfor/maas/internal/manager/upgrader"
 	"github.com/sangfor/maas/pkg/api"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
@@ -23,6 +24,8 @@ const maxRequestBodyBytes = 1 << 20 // 1 MiB
 type ServerConfig struct {
 	ClusterID            string
 	AuthToken            string
+	AgentAuthToken       string
+	AgentAuthenticator   AgentAuthenticator
 	PluginUpgrader       *upgrader.Controller
 	PassthroughBootstrap *bootstrap.Runner
 	DeviceStack          *devicestack.Controller
@@ -52,13 +55,14 @@ func NewServer(worker *reconciler.Worker, cfg ServerConfig) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("POST /api/v1/nodes/{nodeName}/gpu-mode", s.withAuth(s.handleSetNodeGPUMode))
 	mux.HandleFunc("GET /api/v1/nodes/{nodeName}/gpu-mode", s.withAuth(s.handleGetNodeGPUMode))
 	mux.HandleFunc("GET /api/v1/nodes/gpu-mode", s.withAuth(s.handleListNodeGPUModes))
 	mux.HandleFunc("POST /api/v1/plugin-upgrade", s.withAuth(s.handleApplyPluginUpgrade))
 	mux.HandleFunc("GET /api/v1/plugin-upgrade", s.withAuth(s.handleGetPluginUpgrade))
 	mux.HandleFunc("GET /api/v1/passthrough-plugin", s.withAuth(s.handleGetPassthroughPlugin))
-	mux.HandleFunc("POST /api/v1/nodes/{nodeName}/hardware-report", s.withAuth(s.handleHardwareReport))
+	mux.HandleFunc("POST /api/v1/nodes/{nodeName}/hardware-report", s.withAgentAuth(s.handleHardwareReport))
 	mux.HandleFunc("GET /api/v1/nodes/{nodeName}/device-stack", s.withAuth(s.handleGetNodeDeviceStack))
 	mux.HandleFunc("GET /api/v1/device-stacks", s.withAuth(s.handleListDeviceStacks))
 	return mux
@@ -78,8 +82,63 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// withAgentAuth authenticates maas-agent hardware reports separately from admin AuthToken (C1):
+//   - Prefers node-bound K8s TokenReview when AgentAuthenticator is configured and a Bearer token is supplied
+//     (binding identity to the Pod's spec.nodeName so Node A cannot spoof Node B).
+//   - Also accepts dedicated AgentAuthToken (distinct from admin AuthToken) when configured.
+//   - Admin AuthToken is NEVER accepted on agent routes when dedicated agent auth is configured,
+//     and agent tokens NEVER authorize admin routes (gpu-mode, plugin-upgrade, etc.).
+func (s *Server) withAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		token := ""
+		if strings.HasPrefix(authHdr, "Bearer ") {
+			token = strings.TrimPrefix(authHdr, "Bearer ")
+		}
+
+		// Dev-only mode: no admin token, no agent token, and no K8s authenticator configured.
+		if s.cfg.AgentAuthenticator == nil && s.cfg.AgentAuthToken == "" && s.cfg.AuthToken == "" {
+			next(w, r)
+			return
+		}
+
+		// 1. Dedicated agent reporting token (never accepted on admin endpoints).
+		if s.cfg.AgentAuthToken != "" && token != "" {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AgentAuthToken)) == 1 {
+				next(w, r)
+				return
+			}
+		}
+
+		// 2. Node-bound Kubernetes TokenReview authentication (projected maas-agent SA token).
+		if s.cfg.AgentAuthenticator != nil && token != "" {
+			nodeName := r.PathValue("nodeName")
+			podName := r.Header.Get(HeaderAgentPodName)
+			err := s.cfg.AgentAuthenticator.AuthenticateAgent(r.Context(), token, podName, nodeName)
+			if err == nil {
+				next(w, r)
+				return
+			}
+			if errors.Is(err, ErrAgentNodeForbidden) {
+				writeJSONError(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	}
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	if s.deviceStack != nil && !s.deviceStack.Ready() {
+		writeJSONError(w, http.StatusServiceUnavailable, "device stack controller cache not synced yet")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
 func (s *Server) handleSetNodeGPUMode(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +258,10 @@ func (s *Server) handleHardwareReport(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("path nodeName %q does not match body nodeName %q", nodeName, report.NodeName))
 		return
 	}
+	if strings.TrimSpace(report.ClusterID) != "" && s.cfg.ClusterID != "" && report.ClusterID != s.cfg.ClusterID {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("report clusterId %q does not match manager clusterId %q", report.ClusterID, s.cfg.ClusterID))
+		return
+	}
 	report.NodeName = nodeName
 	if report.ClusterID == "" {
 		report.ClusterID = s.cfg.ClusterID
@@ -221,9 +284,13 @@ func (s *Server) handleGetNodeDeviceStack(w http.ResponseWriter, r *http.Request
 		return
 	}
 	nodeName := r.PathValue("nodeName")
-	st, ok := s.deviceStack.GetState(r.Context(), nodeName)
-	if !ok {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no DeviceStackState recorded for node %q", nodeName))
+	st, err := s.deviceStack.GetState(r.Context(), nodeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no DeviceStackState recorded for node %q", nodeName))
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to read DeviceStackState for node %q: %v", nodeName, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -234,7 +301,12 @@ func (s *Server) handleListDeviceStacks(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusServiceUnavailable, "device stack reconciler is not enabled")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.deviceStack.ListStates(r.Context()))
+	list, err := s.deviceStack.ListStates(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("failed to list DeviceStackStates: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func decodeJSONStrict(w http.ResponseWriter, r *http.Request, dst any) error {

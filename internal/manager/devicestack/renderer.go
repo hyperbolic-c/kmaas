@@ -12,6 +12,7 @@ import (
 	"github.com/sangfor/maas/pkg/api"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -22,7 +23,7 @@ func BuildComponentServiceAccount(profileName string, comp ComponentSpec, fallba
 	if comp.Template == TemplateNvidiaPassthrough {
 		return manifests.BuildPassthroughServiceAccount(ns)
 	}
-	automount := false
+	automount := comp.AutomountServiceAccountToken
 	return &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      comp.EffectiveServiceAccountName(),
@@ -37,22 +38,90 @@ func BuildComponentServiceAccount(profileName string, comp ComponentSpec, fallba
 	}
 }
 
-// BuildComponentDaemonSet renders a Kubernetes DaemonSet for a profile component.
-// Every rendered DaemonSet is scoped to nodes labeled with maas.sangfor.com/profile-<profileName>=true.
-func BuildComponentDaemonSet(profileName string, comp ComponentSpec, fallbackNamespace string) *appsv1.DaemonSet {
-	ns := comp.EffectiveNamespace(fallbackNamespace)
-	profileNodeSelector := map[string]string{
-		api.ProfileLabelKey(profileName): "true",
+// BuildComponentClusterRole builds a minimal ClusterRole for device plugins that require
+// Kubernetes API access (e.g. Huawei Ascend device plugin v6.0.0), using a strict subset of
+// maas-manager's ClusterRole permissions so reconciliation never triggers RBAC escalation errors.
+func BuildComponentClusterRole(profileName string, comp ComponentSpec) *rbacv1.ClusterRole {
+	return &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: comp.EffectiveServiceAccountName(),
+			Labels: map[string]string{
+				manifests.LabelManagedBy:  manifests.ManagedByMaasManager,
+				LabelDeviceStackProfile:   profileName,
+				LabelDeviceStackComponent: comp.Name,
+			},
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{""},
+				Resources: []string{"nodes"},
+				Verbs:     []string{"get", "list", "watch", "update", "patch"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"nodes/status"},
+				Verbs:     []string{"patch"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"pods"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
+		},
 	}
-	specHash := componentSpecHash(profileName, comp)
+}
+
+// BuildComponentClusterRoleBinding binds the component ServiceAccount to its minimal ClusterRole.
+func BuildComponentClusterRoleBinding(profileName string, comp ComponentSpec, fallbackNamespace string) *rbacv1.ClusterRoleBinding {
+	ns := comp.EffectiveNamespace(fallbackNamespace)
+	saName := comp.EffectiveServiceAccountName()
+	return &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: saName,
+			Labels: map[string]string{
+				manifests.LabelManagedBy:  manifests.ManagedByMaasManager,
+				LabelDeviceStackProfile:   profileName,
+				LabelDeviceStackComponent: comp.Name,
+			},
+		},
+		Subjects: []rbacv1.Subject{
+			{
+				Kind:      "ServiceAccount",
+				Name:      saName,
+				Namespace: ns,
+			},
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     saName,
+		},
+	}
+}
+
+// BuildComponentDaemonSet renders a Kubernetes DaemonSet for a profile component.
+// Non-NVIDIA components are scoped to maas.sangfor.com/profile-<profileName>=true.
+// Canonical NVIDIA passthrough DaemonSet keeps cluster-wide scheduling (never narrowing
+// NodeSelector to a single profile) so unreported or ARM NVIDIA nodes are never evicted.
+func BuildComponentDaemonSet(
+	profileName string,
+	comp ComponentSpec,
+	fallbackNamespace string,
+	passthroughNodeSelector map[string]string,
+	passthroughFailOnInitErr bool,
+) *appsv1.DaemonSet {
+	ns := comp.EffectiveNamespace(fallbackNamespace)
+	specHash := ComponentSpecHash(profileName, comp)
 
 	if comp.Template == TemplateNvidiaPassthrough {
+		failInit := passthroughFailOnInitErr
 		ds := manifests.BuildPassthroughDaemonSet(manifests.PassthroughOptions{
 			Namespace:        ns,
 			DaemonSetName:    comp.EffectiveResourceName(),
 			Image:            comp.Image,
 			RuntimeClassName: comp.RuntimeClassName,
-			NodeSelector:     profileNodeSelector,
+			NodeSelector:     passthroughNodeSelector,
+			FailOnInitError:  &failInit,
 		})
 		if ds.Labels == nil {
 			ds.Labels = map[string]string{}
@@ -66,11 +135,20 @@ func BuildComponentDaemonSet(profileName string, comp ComponentSpec, fallbackNam
 		return ds
 	}
 
-	podLabels := comp.EffectivePodLabels()
+	profileNodeSelector := map[string]string{
+		api.ProfileLabelKey(profileName): "true",
+	}
+
+	selectorLabels := comp.StablePodSelector()
+	podLabels := make(map[string]string, len(selectorLabels)+len(comp.PodLabels)+2)
+	for k, v := range comp.PodLabels {
+		podLabels[k] = v
+	}
+	for k, v := range selectorLabels {
+		podLabels[k] = v
+	}
 	podLabels[LabelDeviceStackProfile] = profileName
 	podLabels[LabelDeviceStackComponent] = comp.Name
-
-	selectorLabels := comp.EffectivePodLabels()
 
 	var envVars []corev1.EnvVar
 	if len(comp.Env) > 0 {
@@ -80,6 +158,15 @@ func BuildComponentDaemonSet(profileName string, comp ComponentSpec, fallbackNam
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
+			if k == "NODE_NAME" && comp.Env[k] == "" {
+				envVars = append(envVars, corev1.EnvVar{
+					Name: "NODE_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
+					},
+				})
+				continue
+			}
 			envVars = append(envVars, corev1.EnvVar{Name: k, Value: comp.Env[k]})
 		}
 	}
@@ -148,7 +235,7 @@ func BuildComponentDaemonSet(profileName string, comp ComponentSpec, fallbackNam
 		rcName = &v
 	}
 
-	automount := false
+	automount := comp.AutomountServiceAccountToken
 	maxUnavailable := intstr.FromInt32(1)
 
 	return &appsv1.DaemonSet{
@@ -203,8 +290,10 @@ func BuildComponentDaemonSet(profileName string, comp ComponentSpec, fallbackNam
 	}
 }
 
-// SyncManagedDaemonSet updates a MaaS-managed DaemonSet when the desired component spec changes,
-// preserving existing label selectors (immutable in K8s) and existing vGPU exclusion affinities.
+// SyncManagedDaemonSet updates a MaaS-managed non-NVIDIA device-stack DaemonSet only when
+// the component config hash or owned top-level scheduling/identity fields actually change,
+// avoiding update churn from API-server-defaulted container fields (M3) while syncing
+// mutable PodLabels, ServiceAccountName, PriorityClassName, and AutomountServiceAccountToken (M1).
 func SyncManagedDaemonSet(existing, desired *appsv1.DaemonSet) bool {
 	if existing == nil || desired == nil || !manifests.IsManagedByMaas(existing) {
 		return false
@@ -215,33 +304,44 @@ func SyncManagedDaemonSet(existing, desired *appsv1.DaemonSet) bool {
 		curHash = existing.Spec.Template.Annotations[AnnotationComponentConfigHash]
 	}
 
-	changed := false
-	if curHash != wantHash || !reflect.DeepEqual(existing.Spec.Template.Spec.Containers, desired.Spec.Template.Spec.Containers) ||
-		!reflect.DeepEqual(existing.Spec.Template.Spec.Volumes, desired.Spec.Template.Spec.Volumes) ||
-		!reflect.DeepEqual(existing.Spec.Template.Spec.NodeSelector, desired.Spec.Template.Spec.NodeSelector) ||
-		!reflect.DeepEqual(existing.Spec.Template.Spec.RuntimeClassName, desired.Spec.Template.Spec.RuntimeClassName) ||
-		!reflect.DeepEqual(existing.Spec.Template.Spec.Tolerations, desired.Spec.Template.Spec.Tolerations) {
-		existing.Spec.Template.Spec.Containers = desired.Spec.Template.Spec.Containers
-		existing.Spec.Template.Spec.Volumes = desired.Spec.Template.Spec.Volumes
-		existing.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
-		existing.Spec.Template.Spec.RuntimeClassName = desired.Spec.Template.Spec.RuntimeClassName
-		existing.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
-		if existing.Spec.Template.Annotations == nil {
-			existing.Spec.Template.Annotations = map[string]string{}
-		}
-		existing.Spec.Template.Annotations[AnnotationComponentConfigHash] = wantHash
-		changed = true
+	if curHash == wantHash &&
+		reflect.DeepEqual(existing.Spec.Template.Spec.NodeSelector, desired.Spec.Template.Spec.NodeSelector) &&
+		existing.Spec.Template.Spec.ServiceAccountName == desired.Spec.Template.Spec.ServiceAccountName &&
+		existing.Spec.Template.Spec.PriorityClassName == desired.Spec.Template.Spec.PriorityClassName &&
+		reflect.DeepEqual(existing.Spec.Template.Spec.RuntimeClassName, desired.Spec.Template.Spec.RuntimeClassName) &&
+		reflect.DeepEqual(existing.Spec.Template.Spec.AutomountServiceAccountToken, desired.Spec.Template.Spec.AutomountServiceAccountToken) {
+		return false
 	}
 
-	if desired.Spec.Template.Spec.Affinity != nil && existing.Name == manifests.PassthroughDaemonSetName {
-		if manifests.EnsureExcludeVGPUNodesAffinity(existing) {
-			changed = true
+	// Preserve existing immutable selector keys inside template labels, while applying all mutable template labels.
+	mergedLabels := make(map[string]string, len(desired.Spec.Template.Labels))
+	for k, v := range desired.Spec.Template.Labels {
+		mergedLabels[k] = v
+	}
+	if existing.Spec.Selector != nil {
+		for k, v := range existing.Spec.Selector.MatchLabels {
+			mergedLabels[k] = v
 		}
 	}
-	return changed
+	existing.Spec.Template.Labels = mergedLabels
+	if existing.Spec.Template.Annotations == nil {
+		existing.Spec.Template.Annotations = map[string]string{}
+	}
+	existing.Spec.Template.Annotations[AnnotationComponentConfigHash] = wantHash
+
+	existing.Spec.Template.Spec.Containers = desired.Spec.Template.Spec.Containers
+	existing.Spec.Template.Spec.Volumes = desired.Spec.Template.Spec.Volumes
+	existing.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
+	existing.Spec.Template.Spec.RuntimeClassName = desired.Spec.Template.Spec.RuntimeClassName
+	existing.Spec.Template.Spec.ServiceAccountName = desired.Spec.Template.Spec.ServiceAccountName
+	existing.Spec.Template.Spec.PriorityClassName = desired.Spec.Template.Spec.PriorityClassName
+	existing.Spec.Template.Spec.AutomountServiceAccountToken = desired.Spec.Template.Spec.AutomountServiceAccountToken
+	existing.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
+	return true
 }
 
-func componentSpecHash(profileName string, comp ComponentSpec) string {
+// ComponentSpecHash computes a deterministic digest of the profile and component spec.
+func ComponentSpecHash(profileName string, comp ComponentSpec) string {
 	raw, _ := json.Marshal(struct {
 		Profile   string        `json:"profile"`
 		Component ComponentSpec `json:"component"`

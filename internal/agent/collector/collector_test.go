@@ -47,29 +47,37 @@ func TestCollectorHardwareMatrixAndFalsePositiveGuards(t *testing.T) {
 			setup: func(t *testing.T, sysfs, dev string) {
 				addPCIDevice(t, sysfs, "0000:17:00.0", "0x10de", "0x20b2", "0x030200")
 				addPCIDevice(t, sysfs, "0000:65:00.0", "0x10de", "0x20b2", "0x030200")
-				writeFile(t, filepath.Join(dev, "nvidiactl"), "")
-				writeFile(t, filepath.Join(dev, "nvidia0"), "")
-				writeFile(t, filepath.Join(dev, "nvidia1"), "")
 			},
 			wantArch:     api.CPUArchX86,
 			wantProfiles: []string{"x86-nvidia"},
 			wantTotalDev: 2,
 		},
 		{
-			name:    "arm-ascend detects Huawei Ascend NPU and ignores Huawei NIC",
+			name:    "arm-ascend detects Huawei Ascend NPU and ignores Huawei NIC and HiBMC VGA (19e5:1711)",
 			rawArch: "arm64",
 			cpuInfo: "CPU implementer\t: 0x48\nHardware\t: Kunpeng 920\n",
 			setup: func(t *testing.T, sysfs, dev string) {
 				// Ascend 910B processing accelerator (0x120000)
 				addPCIDevice(t, sysfs, "0000:c1:00.0", "0x19e5", "0xd802", "0x120000")
+				// Huawei HiBMC onboard VGA (19e5:1711, 0x030000) - MUST BE IGNORED (H6)
+				addPCIDevice(t, sysfs, "0000:04:00.0", "0x19e5", "0x1711", "0x030000")
 				// Huawei 25GbE NIC (0x020000) - MUST BE IGNORED
 				addPCIDevice(t, sysfs, "0000:7d:00.0", "0x19e5", "0x0222", "0x020000")
-				writeFile(t, filepath.Join(dev, "davinci_manager"), "")
-				writeFile(t, filepath.Join(dev, "davinci0"), "")
 			},
 			wantArch:     api.CPUArchARM,
 			wantProfiles: []string{"arm-ascend"},
 			wantTotalDev: 1,
+		},
+		{
+			name:    "ARM server with ONLY Huawei HiBMC VGA (19e5:1711) reports zero accelerators",
+			rawArch: "arm64",
+			cpuInfo: "CPU implementer\t: 0x48\n",
+			setup: func(t *testing.T, sysfs, dev string) {
+				addPCIDevice(t, sysfs, "0000:04:00.0", "0x19e5", "0x1711", "0x030000")
+			},
+			wantArch:     api.CPUArchARM,
+			wantProfiles: []string{},
+			wantTotalDev: 0,
 		},
 		{
 			name:    "arm-iluvatar detects Tianshu GPU on ARM64",
@@ -92,18 +100,17 @@ func TestCollectorHardwareMatrixAndFalsePositiveGuards(t *testing.T) {
 				// Hygon CPU root bridge (0x060000) & PSP (0x108000) - MUST BE IGNORED
 				addPCIDevice(t, sysfs, "0000:00:00.0", "0x1d94", "0x1450", "0x060000")
 				addPCIDevice(t, sysfs, "0000:00:01.0", "0x1d94", "0x1456", "0x108000")
-				writeFile(t, filepath.Join(dev, "mkfd"), "")
 			},
 			wantArch:     api.CPUArchC86,
 			wantProfiles: []string{"c86-hygon"},
 			wantTotalDev: 1,
 		},
 		{
-			name:    "c86-kunlunxin, c86-iluvatar, and c86-metax heterogeneous detection",
+			name:    "c86-kunlunxin detects driverless Kunlunxin 1d22:3684 with PCI class 0x078000 (H6), plus iluvatar and metax",
 			rawArch: "amd64",
 			cpuInfo: "vendor_id\t: HygonGenuine\n",
 			setup: func(t *testing.T, sysfs, dev string) {
-				addPCIDevice(t, sysfs, "0000:11:00.0", "0x1d22", "0x3684", "0x120000")
+				addPCIDevice(t, sysfs, "0000:11:00.0", "0x1d22", "0x3684", "0x078000")
 				addPCIDevice(t, sysfs, "0000:22:00.0", "0x1e3e", "0x0002", "0x030200")
 				addPCIDevice(t, sysfs, "0000:33:00.0", "0x9999", "0x4000", "0x030200")
 			},
@@ -112,10 +119,13 @@ func TestCollectorHardwareMatrixAndFalsePositiveGuards(t *testing.T) {
 			wantTotalDev: 3,
 		},
 		{
-			name:         "CPU-only node reports empty devices and profiles",
-			rawArch:      "amd64",
-			cpuInfo:      "vendor_id\t: AuthenticAMD\n",
-			setup:        func(t *testing.T, sysfs, dev string) {},
+			name:    "unplugged card with stale /dev file does NOT reappear when PCI sysfs is empty (M10)",
+			rawArch: "amd64",
+			cpuInfo: "vendor_id\t: AuthenticAMD\n",
+			setup: func(t *testing.T, sysfs, dev string) {
+				_ = os.MkdirAll(filepath.Join(sysfs, "bus", "pci", "devices"), 0o755)
+				writeFile(t, filepath.Join(dev, "nvidia0"), "")
+			},
 			wantArch:     api.CPUArchX86,
 			wantProfiles: []string{},
 			wantTotalDev: 0,
@@ -133,6 +143,7 @@ func TestCollectorHardwareMatrixAndFalsePositiveGuards(t *testing.T) {
 			writeFile(t, filepath.Join(procRoot, "cpuinfo"), tc.cpuInfo)
 			writeFile(t, filepath.Join(procRoot, "sys", "kernel", "osrelease"), "6.6.0-kmaas\n")
 			writeFile(t, filepath.Join(etcRoot, "os-release"), `PRETTY_NAME="Ubuntu 24.04 LTS"`+"\n")
+			_ = os.MkdirAll(filepath.Join(sysfsRoot, "bus", "pci", "devices"), 0o755)
 			_ = os.MkdirAll(devRoot, 0o755)
 			tc.setup(t, sysfsRoot, devRoot)
 
@@ -164,9 +175,47 @@ func TestCollectorHardwareMatrixAndFalsePositiveGuards(t *testing.T) {
 			if total != tc.wantTotalDev {
 				t.Fatalf("expected total device count %d, got %d (devices=%+v)", tc.wantTotalDev, total, rep.Devices)
 			}
-			if rep.OSPrettyName != "Ubuntu 24.04 LTS" || rep.KernelVersion != "6.6.0-kmaas" {
-				t.Fatalf("unexpected OS/kernel metadata: os=%q kernel=%q", rep.OSPrettyName, rep.KernelVersion)
+			if rep.ReportSeq != 1 {
+				t.Fatalf("expected monotonic ReportSeq=1, got %d", rep.ReportSeq)
 			}
 		})
 	}
+}
+
+func TestCollectorSurfacesReadErrorsInsteadOfSilentDowngradeOrEmptyReport(t *testing.T) {
+	// H5: Missing /proc/cpuinfo on amd64 must return error instead of degrading c86 to x86.
+	t.Run("missing cpuinfo on amd64 returns error", func(t *testing.T) {
+		root := t.TempDir()
+		c := New(Config{
+			NodeName:  "c86-node",
+			ProcRoot:  filepath.Join(root, "missing-proc"),
+			SysfsRoot: filepath.Join(root, "sys"),
+			DevRoot:   filepath.Join(root, "dev"),
+			RawArch:   "amd64",
+		})
+		if _, err := c.Collect(); err == nil {
+			t.Fatalf("expected error when cpuinfo cannot be read on amd64")
+		}
+	})
+
+	// H5: Unreadable PCI sysfs directory must return error instead of reporting 0 devices.
+	t.Run("unreadable PCI sysfs returns error", func(t *testing.T) {
+		root := t.TempDir()
+		procRoot := filepath.Join(root, "proc")
+		writeFile(t, filepath.Join(procRoot, "cpuinfo"), "vendor_id\t: GenuineIntel\n")
+		// Put a regular file where a directory is expected to trigger a non-ErrNotExist ReadDir error.
+		pciFile := filepath.Join(root, "sys", "bus", "pci", "devices")
+		writeFile(t, pciFile, "not-a-directory")
+
+		c := New(Config{
+			NodeName:  "x86-node",
+			ProcRoot:  procRoot,
+			SysfsRoot: filepath.Join(root, "sys"),
+			DevRoot:   filepath.Join(root, "dev"),
+			RawArch:   "amd64",
+		})
+		if _, err := c.Collect(); err == nil {
+			t.Fatalf("expected error when PCI sysfs directory fails to read")
+		}
+	})
 }
