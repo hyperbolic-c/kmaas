@@ -115,6 +115,10 @@ type Options struct {
 	// ComponentInstallers optionally registers custom DeviceStack component installers keyed by
 	// ComponentSpec.Template name (e.g. "ascend-mindx", "custom-helm").
 	ComponentInstallers map[string]ComponentInstaller
+	// SwitchDrivers optionally registers custom vendor ModeSwitchDrivers (e.g., Ascend NPU -> vNPU,
+	// Hygon DCU -> vDCU) that plug directly into the shared SwitchEngine alongside the built-in
+	// NVIDIA passthrough -> Volcano vGPU driver.
+	SwitchDrivers []ModeSwitchDriver
 
 	Logger           deviceplugin.Logger
 	GPUDetector      GPUDetector

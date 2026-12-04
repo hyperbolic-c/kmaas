@@ -28,7 +28,7 @@
 | 模块包 | 适用组件 | 核心端口接口（Ports） | 说明 |
 |---|---|---|---|
 | `pkg/deviceplugin/controller` | 管理集群 `maas-controller` | `DesiredStateStore` / `ObservedStateStore` / 可选 `PushNotifier` | 统一校验并写入 `ClusterDesiredState`（直通引导、异构设备栈 Profile、插件升级、节点 vGPU 切换），查询与防乱序记录观测态 |
-| `pkg/deviceplugin/manager` | 算力集群 `maas-manager` | `DesiredStateSource` / `ObservedStateSink` / `PluginStatusSink` / `StateHydrator` / `Plugin` / `ComponentInstaller` | 统一管理 4 个内置子特性 + 自定义 `Plugin` 注册表（支持 `Extensions` 配置路由、`HardwareAwarePlugin` 硬件扇出、模板级 `ComponentInstaller`、顶层 `Hydrate` 兼容宿主自有拉取循环） |
+| `pkg/deviceplugin/manager` | 算力集群 `maas-manager` | `DesiredStateSource` / `ObservedStateSink` / `PluginStatusSink` / `StateHydrator` / `Plugin` / `ComponentInstaller` / `ModeSwitchDriver` | 统一管理 4 个内置子特性 + 自定义 `Plugin` 注册表 + 可插拔 `ModeSwitchDriver`（内置 NVIDIA 直通→Volcano vGPU，可一键扩展昇腾 NPU→vNPU、海光 vDCU 等切换，复用全套 Cordon/占用检测/回滚/TaskID 去重与 `DeviceStack` 模式协同） |
 | `pkg/deviceplugin/agent` | 算力节点 `maas-agent` | `HardwareCollector` / `DeviceProbe` / 可选 `HardwareReportSink` | 支持按需 `Collect(ctx)`、注册自定义 `ExtraProbes` 扩展新芯片探测/型号富化，或独立周期上报 |
 | `pkg/deviceplugin/state` | 公共领域守卫 | `ShouldAcceptSwitchStatus` / `ShouldAcceptBootstrapStatus` / `ShouldAcceptUpgradeStatus` | 供内存/PG/宿主自定义 DAO 复用的防乱序与防状态回退纯函数 |
 | `pkg/deviceplugin/adapter/docstore` | 极简文档型 PG 适配器 | 仅需宿主实现 4 个 JSONB 读写方法（`DocumentBackend`） | 适合宿主已有通用 `(cluster_id, module, payload_json)` PG 表的极简接入，新增自定义插件零改表 |

@@ -38,10 +38,12 @@ type fakeClusterDesiredRow struct {
 type fakeNodeTaskRow struct {
 	nodeName  string
 	taskID    string
+	vendor    string
 	mode      string
 	strategy  string
 	cordon    any
 	vgpuRaw   []byte
+	modeRaw   []byte
 	updatedAt time.Time
 }
 
@@ -126,11 +128,13 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		c.state.nodeTasks[cid][node] = fakeNodeTaskRow{
 			nodeName:  node,
 			taskID:    args[2].Value.(string),
-			mode:      args[3].Value.(string),
-			strategy:  args[4].Value.(string),
-			cordon:    args[5].Value,
-			vgpuRaw:   toBytes(args[6].Value),
-			updatedAt: args[7].Value.(time.Time),
+			vendor:    args[3].Value.(string),
+			mode:      args[4].Value.(string),
+			strategy:  args[5].Value.(string),
+			cordon:    args[6].Value,
+			vgpuRaw:   toBytes(args[7].Value),
+			modeRaw:   toBytes(args[8].Value),
+			updatedAt: args[9].Value.(time.Time),
 		}
 	case strings.Contains(q, "DELETE FROM maas_dp_node_switch_desired"):
 		cid := args[0].Value.(string)
@@ -202,10 +206,10 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		cid := args[0].Value.(string)
 		var data [][]driver.Value
 		for _, r := range c.state.nodeTasks[cid] {
-			data = append(data, []driver.Value{r.nodeName, r.taskID, r.mode, r.strategy, r.cordon, r.vgpuRaw})
+			data = append(data, []driver.Value{r.nodeName, r.taskID, r.vendor, r.mode, r.strategy, r.cordon, r.vgpuRaw, r.modeRaw})
 		}
 		return &fakeRows{
-			cols: []string{"node_name", "task_id", "target_mode", "uninstall_strategy", "cordon_during_switch", "vgpu_config"},
+			cols: []string{"node_name", "task_id", "vendor", "target_mode", "uninstall_strategy", "cordon_during_switch", "vgpu_config", "mode_config"},
 			data: data,
 		}, nil
 

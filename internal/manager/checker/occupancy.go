@@ -31,23 +31,58 @@ type OccupancyChecker interface {
 	FindOccupyingPods(ctx context.Context, nodeName string) ([]string, error)
 }
 
-// KubeOccupancyChecker inspects Pods scheduled to a node via the Kubernetes API.
-type KubeOccupancyChecker struct {
-	client          kubernetes.Interface
-	pluginNamespace string
-	resourceNames   []corev1.ResourceName
+// ResourceOccupancyConfig parameterizes KubeOccupancyChecker for any accelerator vendor
+// (e.g., NVIDIA GPU, Huawei Ascend NPU, Hygon DCU, MetaX GPU).
+type ResourceOccupancyConfig struct {
+	PluginNamespace  string
+	ResourceNames    []corev1.ResourceName
+	ResourcePrefixes []string
+	// ExemptPodLabels maps label key -> accepted values for device-plugin pods in PluginNamespace
+	// that should not be treated as business workloads occupying the accelerator.
+	ExemptPodLabels map[string][]string
 }
 
-// NewKubeOccupancyChecker creates a KubeOccupancyChecker with default GPU resource keys.
+// KubeOccupancyChecker inspects Pods scheduled to a node via the Kubernetes API.
+type KubeOccupancyChecker struct {
+	client           kubernetes.Interface
+	pluginNamespace  string
+	resourceNames    []corev1.ResourceName
+	resourcePrefixes []string
+	exemptPodLabels  map[string][]string
+}
+
+// NewKubeOccupancyChecker creates a KubeOccupancyChecker with default NVIDIA GPU/vGPU resource keys.
 func NewKubeOccupancyChecker(client kubernetes.Interface, pluginNamespace ...string) *KubeOccupancyChecker {
 	ns := defaultPluginNamespace
 	if len(pluginNamespace) > 0 && strings.TrimSpace(pluginNamespace[0]) != "" {
 		ns = pluginNamespace[0]
 	}
+	return NewResourceOccupancyChecker(client, ResourceOccupancyConfig{
+		PluginNamespace:  ns,
+		ResourceNames:    DefaultGPUResourceNames,
+		ResourcePrefixes: []string{nvidiaMIGPrefix},
+		ExemptPodLabels: map[string][]string{
+			"name": {"nvidia-device-plugin-ds", "volcano-device-plugin"},
+		},
+	})
+}
+
+// NewResourceOccupancyChecker creates a vendor-agnostic KubeOccupancyChecker configured by cfg.
+func NewResourceOccupancyChecker(client kubernetes.Interface, cfg ResourceOccupancyConfig) *KubeOccupancyChecker {
+	ns := strings.TrimSpace(cfg.PluginNamespace)
+	if ns == "" {
+		ns = defaultPluginNamespace
+	}
+	exempt := make(map[string][]string, len(cfg.ExemptPodLabels))
+	for k, vals := range cfg.ExemptPodLabels {
+		exempt[k] = append([]string(nil), vals...)
+	}
 	return &KubeOccupancyChecker{
-		client:          client,
-		pluginNamespace: ns,
-		resourceNames:   append([]corev1.ResourceName(nil), DefaultGPUResourceNames...),
+		client:           client,
+		pluginNamespace:  ns,
+		resourceNames:    append([]corev1.ResourceName(nil), cfg.ResourceNames...),
+		resourcePrefixes: append([]string(nil), cfg.ResourcePrefixes...),
+		exemptPodLabels:  exempt,
 	}
 }
 
@@ -92,8 +127,13 @@ func (c *KubeOccupancyChecker) podUsesGPU(pod *corev1.Pod) bool {
 			}
 		}
 		for resName, qty := range list {
-			if strings.HasPrefix(string(resName), nvidiaMIGPrefix) && qty.Cmp(zeroQuantity) > 0 {
-				return true
+			if qty.Cmp(zeroQuantity) <= 0 {
+				continue
+			}
+			for _, prefix := range c.resourcePrefixes {
+				if prefix != "" && strings.HasPrefix(string(resName), prefix) {
+					return true
+				}
 			}
 		}
 		return false
@@ -112,13 +152,19 @@ func (c *KubeOccupancyChecker) podUsesGPU(pod *corev1.Pod) bool {
 }
 
 func (c *KubeOccupancyChecker) isDevicePluginPod(pod *corev1.Pod) bool {
-	if pod.Namespace != c.pluginNamespace {
+	if pod.Namespace != c.pluginNamespace || pod.Labels == nil {
 		return false
 	}
-	switch pod.Labels["name"] {
-	case "nvidia-device-plugin-ds", "volcano-device-plugin":
-		return true
-	default:
-		return false
+	for k, vals := range c.exemptPodLabels {
+		got, ok := pod.Labels[k]
+		if !ok {
+			continue
+		}
+		for _, want := range vals {
+			if got == want {
+				return true
+			}
+		}
 	}
+	return false
 }

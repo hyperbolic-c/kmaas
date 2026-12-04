@@ -16,10 +16,12 @@ CREATE TABLE IF NOT EXISTS maas_dp_node_switch_desired (
     cluster_id           TEXT NOT NULL,
     node_name            TEXT NOT NULL,
     task_id              TEXT NOT NULL,
+    vendor               TEXT NOT NULL DEFAULT 'nvidia',
     target_mode          TEXT NOT NULL,
     uninstall_strategy   TEXT NOT NULL DEFAULT '',
     cordon_during_switch BOOLEAN,
     vgpu_config          JSONB,
+    mode_config          JSONB,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (cluster_id, node_name)
 );

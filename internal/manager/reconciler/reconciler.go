@@ -12,11 +12,7 @@ import (
 	"github.com/sangfor/maas/pkg/api"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 )
@@ -30,7 +26,7 @@ const (
 	defaultSwitchTimeout = 10 * time.Minute
 )
 
-// Config configures the Kubernetes reconciliation behavior of maas-manager.
+// Config configures the generic accelerator mode-switch Reconciler and its built-in/custom drivers.
 type Config struct {
 	Namespace                string
 	VolcanoImage             string
@@ -43,7 +39,11 @@ type Config struct {
 	PassthroughMu            *sync.Mutex
 	GPUDetector              checker.GPUDetector
 	Occupancy                checker.OccupancyChecker
-	Clock                    func() time.Time
+	// SwitchDrivers registers additional vendor ModeSwitchDrivers (e.g., Ascend NPU -> vNPU,
+	// Hygon DCU -> vDCU, or reverse passthrough transitions). Custom drivers are checked before
+	// the built-in NvidiaVolcanoDriver so hosts can either extend or override transitions.
+	SwitchDrivers []ModeSwitchDriver
+	Clock         func() time.Time
 }
 
 // Result is returned by Reconcile to communicate current status and whether to requeue.
@@ -52,16 +52,18 @@ type Result struct {
 	RequeueAfter time.Duration
 }
 
-// Reconciler drives a single node from GPU passthrough to Volcano vGPU mode via client-go.
+// Reconciler is the vendor-agnostic mode-switch state machine (SwitchEngine).
+// It enforces all common safety invariants (timeout, TOCTOU-free Cordon + occupancy rollback,
+// switching mode lifecycle, requeue polling, final Uncordon) while delegating vendor-specific
+// plugin uninstall/install/verification to the matched ModeSwitchDriver.
 type Reconciler struct {
-	client      kubernetes.Interface
-	cfg         Config
-	gpuDetector checker.GPUDetector
-	occupancy   checker.OccupancyChecker
-	now         func() time.Time
+	client  kubernetes.Interface
+	cfg     Config
+	drivers []ModeSwitchDriver
+	now     func() time.Time
 }
 
-// New constructs a Reconciler with sane defaults for any omitted Config fields.
+// New constructs a Reconciler with the built-in NvidiaVolcanoDriver plus any custom SwitchDrivers.
 func New(client kubernetes.Interface, cfg Config) *Reconciler {
 	if strings.TrimSpace(cfg.Namespace) == "" {
 		cfg.Namespace = manifests.DefaultPluginNamespace
@@ -87,28 +89,43 @@ func New(client kubernetes.Interface, cfg Config) *Reconciler {
 	if cfg.PassthroughMu == nil {
 		cfg.PassthroughMu = &sync.Mutex{}
 	}
-	detector := cfg.GPUDetector
-	if detector == nil {
-		detector = checker.NewDefaultGPUDetector()
+	if cfg.GPUDetector == nil {
+		cfg.GPUDetector = checker.NewDefaultGPUDetector()
 	}
-	occ := cfg.Occupancy
-	if occ == nil {
-		occ = checker.NewKubeOccupancyChecker(client, cfg.Namespace)
+	if cfg.Occupancy == nil {
+		cfg.Occupancy = checker.NewKubeOccupancyChecker(client, cfg.Namespace)
 	}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+
+	drivers := make([]ModeSwitchDriver, 0, len(cfg.SwitchDrivers)+1)
+	for _, d := range cfg.SwitchDrivers {
+		if d != nil {
+			drivers = append(drivers, d)
+		}
+	}
+	drivers = append(drivers, NewNvidiaVolcanoDriver(client, cfg))
+
 	return &Reconciler{
-		client:      client,
-		cfg:         cfg,
-		gpuDetector: detector,
-		occupancy:   occ,
-		now:         clock,
+		client:  client,
+		cfg:     cfg,
+		drivers: drivers,
+		now:     clock,
 	}
 }
 
-// Reconcile executes one idempotent reconciliation pass for req.NodeName.
+func (r *Reconciler) matchDriver(vendor api.AcceleratorVendor, fromMode, toMode api.GPUMode) ModeSwitchDriver {
+	for _, d := range r.drivers {
+		if d.Vendor() == vendor && d.Supports(fromMode, toMode) {
+			return d
+		}
+	}
+	return nil
+}
+
+// Reconcile executes one idempotent reconciliation pass for req.NodeName using the matched ModeSwitchDriver.
 func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Result, error) {
 	if err := req.Validate(); err != nil {
 		return Result{
@@ -129,17 +146,50 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}, fmt.Errorf("get node %q: %w", req.NodeName, err)
 	}
 
+	vendor := req.EffectiveVendor()
 	inProgress := node.Annotations[annotationSwitchInProgress] == "true"
-	curMode := currentNodeMode(node)
 
-	// Step 1: Check NVIDIA GPU presence only before a switch commits.
-	// Once inProgress is true, eviction of nvidia-device-plugin can temporarily drop
-	// node.Status.Capacity["nvidia.com/gpu"] to 0 on nodes lacking NFD/GFD labels.
+	// Resolve driver using vendor and node's current mode.
+	var driver ModeSwitchDriver
+	var curMode api.GPUMode
+	for _, d := range r.drivers {
+		if d.Vendor() != vendor {
+			continue
+		}
+		cm := d.CurrentMode(node)
+		if d.Supports(cm, req.TargetMode) {
+			driver = d
+			curMode = cm
+			break
+		}
+	}
+	if driver == nil {
+		return Result{
+			Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonUnsupportedTransition,
+				fmt.Sprintf("no switch driver registered for vendor=%q targetMode=%q", vendor, req.TargetMode), nil),
+		}, nil
+	}
+	if err := driver.ValidateRequest(req); err != nil {
+		return Result{
+			Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonUnsupportedTransition, err.Error(), nil),
+		}, nil
+	}
+
+	modeLabelKey := driver.ModeLabelKey()
+	if strings.TrimSpace(modeLabelKey) == "" {
+		modeLabelKey = api.NodeDeviceModeLabel(vendor)
+	}
+
+	// Step 1: Verify target accelerator hardware only before a switch commits.
+	// Once inProgress is true, eviction of the source plugin can temporarily drop node capacity to 0.
 	if !inProgress {
-		isNvidia, detectDetail := r.gpuDetector.IsNvidiaNode(ctx, node)
-		if !isNvidia {
+		ok, hwReason, detectDetail := driver.DetectHardware(ctx, node)
+		if !ok {
+			if hwReason == "" {
+				hwReason = api.ReasonHardwareMismatch
+			}
 			return Result{
-				Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonNonNvidiaGPU,
+				Status: r.status(req, curMode, api.PhaseTerminated, hwReason,
 					fmt.Sprintf("switch terminated: %s", detectDetail), nil),
 			}, nil
 		}
@@ -155,65 +205,61 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}, nil
 	}
 
-	// Step 2: Idempotent fast-path if node is already explicitly labeled and running healthy vGPU mode.
-	if !inProgress && node.Labels[api.NodeGPUModeLabel] == string(api.GPUModeVGPU) {
-		hasOldPod, err := r.hasPluginPodOnNode(ctx, req.NodeName, r.cfg.PassthroughPodLabelKey, r.cfg.PassthroughPodLabelValue)
+	// Step 2: Idempotent fast-path if node is already explicitly labeled and healthy in TargetMode.
+	if !inProgress && node.Labels[modeLabelKey] == string(req.TargetMode) {
+		srcActive, _, err := driver.IsSourceActiveOnNode(ctx, req.NodeName)
 		if err != nil {
 			return Result{
-				Status: r.status(req, api.GPUModeVGPU, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+				Status: r.status(req, req.TargetMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 			}, err
 		}
-		ready, err := r.isVolcanoReadyOnNode(ctx, node)
+		targetReady, _, err := driver.IsTargetReadyOnNode(ctx, node, req)
 		if err != nil {
 			return Result{
-				Status: r.status(req, api.GPUModeVGPU, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+				Status: r.status(req, req.TargetMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 			}, err
 		}
-		if !hasOldPod && ready {
+		if !srcActive && targetReady {
 			return Result{
-				Status: r.status(req, api.GPUModeVGPU, api.PhaseSucceeded, api.ReasonAlreadyInTargetMode,
-					fmt.Sprintf("node %q is already in vgpu mode", req.NodeName), nil),
+				Status: r.status(req, req.TargetMode, api.PhaseSucceeded, api.ReasonAlreadyInTargetMode,
+					fmt.Sprintf("node %q is already in %s mode", req.NodeName, req.TargetMode), nil),
 			}, nil
 		}
 	}
 
-	// Step 2b: Guard against external NVIDIA device plugin ownership (e.g., GPU Operator in another namespace)
-	// before cordoning or mutating node labels, so we never run two device plugins on the same GPU.
+	// Step 2b: Guard against conflicting external device plugin ownership before mutating node state.
 	if !inProgress {
-		extPod, err := r.findExternalNvidiaPluginPodOnNode(ctx, req.NodeName)
+		conflict, err := driver.CheckExternalConflict(ctx, node, req)
 		if err != nil {
 			return Result{
 				Status: r.status(req, curMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 			}, err
 		}
-		if extPod != "" {
+		if conflict != "" {
 			return Result{
 				Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonExternalPluginManaged,
-					fmt.Sprintf("switch terminated: node %q is managed by external NVIDIA device plugin pod %s; remove or exclude it before switching to vgpu",
-						req.NodeName, extPod), nil),
+					fmt.Sprintf("switch terminated: %s", conflict), nil),
 			}, nil
 		}
 	}
 
-	// Step 3: Guard cluster-wide delete-daemonset strategy before mutating anything.
-	if !inProgress && req.EffectiveUninstallStrategy() == api.UninstallStrategyDeleteDaemonSet {
-		otherNodes, err := r.findOtherPassthroughNvidiaNodes(ctx, req.NodeName)
+	// Step 3: Enforce driver-defined cluster-wide preconditions before mutating anything.
+	if !inProgress {
+		refuseReason, refuseDetail, err := driver.ValidateClusterGuards(ctx, node, req)
 		if err != nil {
 			return Result{
 				Status: r.status(req, curMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 			}, err
 		}
-		if len(otherNodes) > 0 {
+		if refuseReason != "" {
 			return Result{
-				Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonUnsupportedTransition,
-					fmt.Sprintf("delete-daemonset refused: other passthrough NVIDIA nodes still exist (%s); use node-scoped strategy",
-						strings.Join(otherNodes, ", ")), nil),
+				Status: r.status(req, curMode, api.PhaseTerminated, refuseReason, refuseDetail, nil),
 			}, nil
 		}
 	}
 
-	// Step 4: If switch has not yet committed, cordon FIRST to close the TOCTOU window,
-	// then check GPU occupancy, rolling back our temporary cordon if GPU is in use.
+	// Step 4: Cordon FIRST to close the TOCTOU window, then check accelerator occupancy,
+	// rolling back our temporary cordon if any workload occupies the device.
 	if !inProgress {
 		cordonedByUs := false
 		if req.ShouldCordonDuringSwitch() {
@@ -226,27 +272,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 			}
 		}
 
-		occupyingPods, err := r.occupancy.FindOccupyingPods(ctx, req.NodeName)
+		occupyingPods, err := driver.FindOccupyingPods(ctx, req.NodeName)
 		if err != nil {
 			if cordonedByUs {
 				_ = r.rollbackCordonOnNode(ctx, req.NodeName)
 			}
 			return Result{
 				Status: r.status(req, curMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
-			}, fmt.Errorf("check GPU occupancy on node %q: %w", req.NodeName, err)
+			}, fmt.Errorf("check device occupancy on node %q: %w", req.NodeName, err)
 		}
 		if len(occupyingPods) > 0 {
 			if cordonedByUs {
 				_ = r.rollbackCordonOnNode(ctx, req.NodeName)
 			}
+			busyReason := driver.DeviceInUseReason()
+			if busyReason == "" {
+				busyReason = api.ReasonDeviceInUse
+			}
 			return Result{
-				Status: r.status(req, curMode, api.PhaseTerminated, api.ReasonGPUInUse,
-					fmt.Sprintf("switch terminated: GPU on node %q is occupied by %d pod(s)", req.NodeName, len(occupyingPods)),
+				Status: r.status(req, curMode, api.PhaseTerminated, busyReason,
+					fmt.Sprintf("switch terminated: accelerator on node %q is occupied by %d pod(s)", req.NodeName, len(occupyingPods)),
 					occupyingPods),
 			}, nil
 		}
 
-		node, err = r.commitSwitchStartOnNode(ctx, req.NodeName)
+		node, err = r.commitSwitchStartOnNode(ctx, req.NodeName, modeLabelKey)
 		if err != nil {
 			if cordonedByUs {
 				_ = r.rollbackCordonOnNode(ctx, req.NodeName)
@@ -257,74 +307,56 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 		}
 	}
 
-	// Step 5: Uninstall legacy passthrough device plugin from this node (and persist any inherited runtimeClassName).
-	inheritedRuntimeClass, err := r.uninstallPassthroughPlugin(ctx, req.NodeName, req.EffectiveUninstallStrategy())
-	if err != nil {
+	// Step 5: Deactivate source-mode device plugin on this node and wait for its pod(s) to exit.
+	if err := driver.DeactivateSource(ctx, node, req); err != nil {
 		return Result{
 			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
 
-	hasOldPod, err := r.hasPluginPodOnNode(ctx, req.NodeName, r.cfg.PassthroughPodLabelKey, r.cfg.PassthroughPodLabelValue)
+	srcActive, waitDetail, err := driver.IsSourceActiveOnNode(ctx, req.NodeName)
 	if err != nil {
 		return Result{
 			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
-	if hasOldPod {
+	if srcActive {
+		if waitDetail == "" {
+			waitDetail = fmt.Sprintf("waiting for source device plugin pod on node %q to terminate", req.NodeName)
+		}
 		return Result{
-			Status: r.status(req, api.GPUModeSwitching, api.PhaseUninstallingOldPlugin, "",
-				fmt.Sprintf("waiting for %s pod on node %q to terminate", r.cfg.PassthroughDaemonSetName, req.NodeName), nil),
+			Status:       r.status(req, api.GPUModeSwitching, api.PhaseUninstallingOldPlugin, "", waitDetail, nil),
 			RequeueAfter: r.cfg.RequeueInterval,
 		}, nil
 	}
 
-	// Also verify no external NVIDIA passthrough device plugin pod remains active on the node.
-	if extPod, err := r.findExternalNvidiaPluginPodOnNode(ctx, req.NodeName); err != nil {
-		return Result{
-			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
-		}, err
-	} else if extPod != "" {
-		return Result{
-			Status: r.status(req, api.GPUModeSwitching, api.PhaseUninstallingOldPlugin, "",
-				fmt.Sprintf("waiting for external NVIDIA device plugin pod %s on node %q to terminate", extPod, req.NodeName), nil),
-			RequeueAfter: r.cfg.RequeueInterval,
-		}, nil
-	}
-
-	// Step 6: Install/reconcile Volcano vGPU device plugin stack and label node as vgpu.
-	effectiveRuntimeClass := r.cfg.RuntimeClassName
-	if effectiveRuntimeClass == "" {
-		effectiveRuntimeClass = inheritedRuntimeClass
-	}
-	if effectiveRuntimeClass == "" && node.Annotations != nil {
-		effectiveRuntimeClass = node.Annotations[annotationInheritedRuntimeClass]
-	}
-	if err := r.reconcileVolcanoStack(ctx, req.NodeName, req.EffectiveVGPUConfig(), effectiveRuntimeClass); err != nil {
+	// Step 6: Activate target-mode device plugin stack and label node with TargetMode.
+	if err := driver.ActivateTarget(ctx, node, req); err != nil {
 		return Result{
 			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
 
-	node, err = r.ensureNodeModeLabel(ctx, req.NodeName, api.GPUModeVGPU)
+	node, err = r.ensureNodeModeLabel(ctx, req.NodeName, modeLabelKey, req.TargetMode)
 	if err != nil {
 		return Result{
 			Status: r.status(req, api.GPUModeSwitching, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
 
-	// Step 7: Verify volcano-device-plugin pod is Ready (and not terminating) and node reports volcano.sh/vgpu-number.
-	ready, err := r.isVolcanoReadyOnNode(ctx, node)
+	// Step 7: Verify target-mode device plugin pod is Ready and expected extended resources are advertised.
+	ready, verifyDetail, err := driver.IsTargetReadyOnNode(ctx, node, req)
 	if err != nil {
 		return Result{
-			Status: r.status(req, api.GPUModeVGPU, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+			Status: r.status(req, req.TargetMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
 	if !ready {
+		if verifyDetail == "" {
+			verifyDetail = fmt.Sprintf("waiting for target %s device plugin readiness on node %q", req.TargetMode, req.NodeName)
+		}
 		return Result{
-			Status: r.status(req, api.GPUModeVGPU, api.PhaseVerifying, "",
-				fmt.Sprintf("waiting for %s pod Ready and %s allocatable on node %q",
-					manifests.VolcanoDaemonSetName, checker.ResourceVolcanoVGPUNum, req.NodeName), nil),
+			Status:       r.status(req, req.TargetMode, api.PhaseVerifying, "", verifyDetail, nil),
 			RequeueAfter: r.cfg.RequeueInterval,
 		}, nil
 	}
@@ -332,13 +364,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req api.SwitchRequest) (Resu
 	// Step 8: Complete switch and release any temporary cordon created by us.
 	if _, err := r.finishSwitchOnNode(ctx, req.NodeName); err != nil {
 		return Result{
-			Status: r.status(req, api.GPUModeVGPU, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
+			Status: r.status(req, req.TargetMode, api.PhaseFailed, api.ReasonReconcileError, err.Error(), nil),
 		}, err
 	}
 
 	return Result{
-		Status: r.status(req, api.GPUModeVGPU, api.PhaseSucceeded, api.ReasonSwitchSucceeded,
-			fmt.Sprintf("node %q switched to vgpu mode successfully", req.NodeName), nil),
+		Status: r.status(req, req.TargetMode, api.PhaseSucceeded, api.ReasonSwitchSucceeded,
+			fmt.Sprintf("node %q switched to %s mode successfully", req.NodeName, req.TargetMode), nil),
 	}, nil
 }
 
@@ -355,27 +387,6 @@ func (r *Reconciler) isTimedOut(node *corev1.Node) bool {
 		return false
 	}
 	return r.now().Sub(startedAt) >= r.cfg.SwitchTimeout
-}
-
-func (r *Reconciler) findOtherPassthroughNvidiaNodes(ctx context.Context, targetNode string) ([]string, error) {
-	nodeList, err := r.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("list nodes for delete-daemonset guard: %w", err)
-	}
-	var others []string
-	for i := range nodeList.Items {
-		n := &nodeList.Items[i]
-		if n.Name == targetNode {
-			continue
-		}
-		if n.Labels[api.NodeGPUModeLabel] == string(api.GPUModeVGPU) {
-			continue
-		}
-		if isNvidia, _ := r.gpuDetector.IsNvidiaNode(ctx, n); isNvidia {
-			others = append(others, n.Name)
-		}
-	}
-	return others, nil
 }
 
 func (r *Reconciler) cordonNodeForSwitch(ctx context.Context, nodeName string) (*corev1.Node, bool, error) {
@@ -428,7 +439,7 @@ func (r *Reconciler) rollbackCordonOnNode(ctx context.Context, nodeName string) 
 	})
 }
 
-func (r *Reconciler) commitSwitchStartOnNode(ctx context.Context, nodeName string) (*corev1.Node, error) {
+func (r *Reconciler) commitSwitchStartOnNode(ctx context.Context, nodeName, modeLabelKey string) (*corev1.Node, error) {
 	var resultNode *corev1.Node
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		n, err := r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
@@ -442,7 +453,7 @@ func (r *Reconciler) commitSwitchStartOnNode(ctx context.Context, nodeName strin
 		if updated.Annotations == nil {
 			updated.Annotations = map[string]string{}
 		}
-		updated.Labels[api.NodeGPUModeLabel] = string(api.GPUModeSwitching)
+		updated.Labels[modeLabelKey] = string(api.GPUModeSwitching)
 		updated.Annotations[annotationSwitchInProgress] = "true"
 		if updated.Annotations[annotationSwitchStartedAt] == "" {
 			updated.Annotations[annotationSwitchStartedAt] = r.now().UTC().Format(time.RFC3339Nano)
@@ -460,14 +471,14 @@ func (r *Reconciler) commitSwitchStartOnNode(ctx context.Context, nodeName strin
 	return resultNode, nil
 }
 
-func (r *Reconciler) ensureNodeModeLabel(ctx context.Context, nodeName string, mode api.GPUMode) (*corev1.Node, error) {
+func (r *Reconciler) ensureNodeModeLabel(ctx context.Context, nodeName, modeLabelKey string, mode api.GPUMode) (*corev1.Node, error) {
 	var resultNode *corev1.Node
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		n, err := r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
-		if n.Labels != nil && n.Labels[api.NodeGPUModeLabel] == string(mode) {
+		if n.Labels != nil && n.Labels[modeLabelKey] == string(mode) {
 			resultNode = n
 			return nil
 		}
@@ -475,7 +486,7 @@ func (r *Reconciler) ensureNodeModeLabel(ctx context.Context, nodeName string, m
 		if updated.Labels == nil {
 			updated.Labels = map[string]string{}
 		}
-		updated.Labels[api.NodeGPUModeLabel] = string(mode)
+		updated.Labels[modeLabelKey] = string(mode)
 		out, err := r.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{})
 		if err != nil {
 			return err
@@ -484,7 +495,7 @@ func (r *Reconciler) ensureNodeModeLabel(ctx context.Context, nodeName string, m
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("update node %q mode label to %s: %w", nodeName, mode, err)
+		return nil, fmt.Errorf("update node %q mode label %s to %s: %w", nodeName, modeLabelKey, mode, err)
 	}
 	return resultNode, nil
 }
@@ -532,329 +543,6 @@ func (r *Reconciler) clearInProgressAnnotations(ctx context.Context, nodeName st
 	})
 }
 
-func (r *Reconciler) persistInheritedRuntimeClass(ctx context.Context, nodeName, runtimeClass string) error {
-	if strings.TrimSpace(runtimeClass) == "" {
-		return nil
-	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		n, err := r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if n.Annotations != nil && n.Annotations[annotationInheritedRuntimeClass] == runtimeClass {
-			return nil
-		}
-		updated := n.DeepCopy()
-		if updated.Annotations == nil {
-			updated.Annotations = map[string]string{}
-		}
-		updated.Annotations[annotationInheritedRuntimeClass] = runtimeClass
-		_, err = r.client.CoreV1().Nodes().Update(ctx, updated, metav1.UpdateOptions{})
-		return err
-	})
-}
-
-func (r *Reconciler) recordPassthroughDeletedState(ctx context.Context) error {
-	cmClient := r.client.CoreV1().ConfigMaps(r.cfg.Namespace)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existing, err := cmClient.Get(ctx, manifests.PassthroughStateConfigMapName, metav1.GetOptions{})
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				return err
-			}
-			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      manifests.PassthroughStateConfigMapName,
-					Namespace: r.cfg.Namespace,
-					Labels: map[string]string{
-						manifests.LabelManagedBy: manifests.ManagedByMaasManager,
-					},
-				},
-				Data: map[string]string{
-					manifests.StateKeyPassthroughDeleted: "true",
-				},
-			}
-			_, createErr := cmClient.Create(ctx, cm, metav1.CreateOptions{})
-			if apierrors.IsAlreadyExists(createErr) {
-				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, manifests.PassthroughStateConfigMapName, createErr)
-			}
-			return createErr
-		}
-		if existing.Data != nil && existing.Data[manifests.StateKeyPassthroughDeleted] == "true" {
-			return nil
-		}
-		updated := existing.DeepCopy()
-		if updated.Data == nil {
-			updated.Data = map[string]string{}
-		}
-		updated.Data[manifests.StateKeyPassthroughDeleted] = "true"
-		_, err = cmClient.Update(ctx, updated, metav1.UpdateOptions{})
-		return err
-	})
-}
-
-func (r *Reconciler) uninstallPassthroughPlugin(ctx context.Context, nodeName string, strategy api.UninstallStrategy) (string, error) {
-	dsClient := r.client.AppsV1().DaemonSets(r.cfg.Namespace)
-	var runtimeClass string
-
-	if strategy == api.UninstallStrategyDeleteDaemonSet {
-		r.cfg.PassthroughMu.Lock()
-		defer r.cfg.PassthroughMu.Unlock()
-
-		ds, err := dsClient.Get(ctx, r.cfg.PassthroughDaemonSetName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return "", fmt.Errorf("get passthrough daemonset before delete: %w", err)
-		}
-		if err == nil && ds.Spec.Template.Spec.RuntimeClassName != nil {
-			runtimeClass = *ds.Spec.Template.Spec.RuntimeClassName
-			if persistErr := r.persistInheritedRuntimeClass(ctx, nodeName, runtimeClass); persistErr != nil {
-				return "", fmt.Errorf("persist inherited runtimeClassName on node %q: %w", nodeName, persistErr)
-			}
-		}
-		if stateErr := r.recordPassthroughDeletedState(ctx); stateErr != nil {
-			return "", fmt.Errorf("persist passthrough delete intent: %w", stateErr)
-		}
-		if err == nil {
-			delErr := dsClient.Delete(ctx, r.cfg.PassthroughDaemonSetName, metav1.DeleteOptions{})
-			if delErr != nil && !apierrors.IsNotFound(delErr) {
-				return "", fmt.Errorf("delete passthrough daemonset: %w", delErr)
-			}
-		}
-		return runtimeClass, nil
-	}
-
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		ds, err := dsClient.Get(ctx, r.cfg.PassthroughDaemonSetName, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		if ds.Spec.Template.Spec.RuntimeClassName != nil {
-			runtimeClass = *ds.Spec.Template.Spec.RuntimeClassName
-		}
-		updated := ds.DeepCopy()
-		if manifests.EnsureExcludeVGPUNodesAffinity(updated) {
-			if _, err := dsClient.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return "", fmt.Errorf("patch passthrough daemonset nodeAffinity: %w", err)
-	}
-	if runtimeClass != "" {
-		if persistErr := r.persistInheritedRuntimeClass(ctx, nodeName, runtimeClass); persistErr != nil {
-			return "", fmt.Errorf("persist inherited runtimeClassName on node %q: %w", nodeName, persistErr)
-		}
-	}
-	return runtimeClass, nil
-}
-
-func (r *Reconciler) reconcileVolcanoStack(ctx context.Context, nodeName string, vgpuCfg api.VGPUConfig, runtimeClass string) error {
-	ns := r.cfg.Namespace
-
-	// 1. volcano-vgpu-device-config ConfigMap
-	cmClient := r.client.CoreV1().ConfigMaps(ns)
-	if _, err := cmClient.Get(ctx, manifests.VolcanoDeviceConfigMapName, metav1.GetOptions{}); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get %s configmap: %w", manifests.VolcanoDeviceConfigMapName, err)
-		}
-		if _, err := cmClient.Create(ctx, manifests.BuildVolcanoDeviceConfigMap(ns), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create %s configmap: %w", manifests.VolcanoDeviceConfigMapName, err)
-		}
-	}
-
-	// 2. volcano-vgpu-node-config ConfigMap (conflict-safe upsert; skips no-op writes)
-	if err := r.reconcileVolcanoNodeConfigMap(ctx, nodeName, vgpuCfg); err != nil {
-		return err
-	}
-
-	// 3. ServiceAccount
-	saClient := r.client.CoreV1().ServiceAccounts(ns)
-	if _, err := saClient.Get(ctx, manifests.VolcanoServiceAccountName, metav1.GetOptions{}); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get %s serviceaccount: %w", manifests.VolcanoServiceAccountName, err)
-		}
-		if _, err := saClient.Create(ctx, manifests.BuildVolcanoServiceAccount(ns), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create %s serviceaccount: %w", manifests.VolcanoServiceAccountName, err)
-		}
-	}
-
-	// 4. ClusterRole
-	crClient := r.client.RbacV1().ClusterRoles()
-	if _, err := crClient.Get(ctx, manifests.VolcanoClusterRoleName, metav1.GetOptions{}); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get %s clusterrole: %w", manifests.VolcanoClusterRoleName, err)
-		}
-		if _, err := crClient.Create(ctx, manifests.BuildVolcanoClusterRole(), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create %s clusterrole: %w", manifests.VolcanoClusterRoleName, err)
-		}
-	}
-
-	// 5. ClusterRoleBinding
-	crbClient := r.client.RbacV1().ClusterRoleBindings()
-	if _, err := crbClient.Get(ctx, manifests.VolcanoClusterRoleBindingName, metav1.GetOptions{}); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get %s clusterrolebinding: %w", manifests.VolcanoClusterRoleBindingName, err)
-		}
-		if _, err := crbClient.Create(ctx, manifests.BuildVolcanoClusterRoleBinding(ns), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create %s clusterrolebinding: %w", manifests.VolcanoClusterRoleBindingName, err)
-		}
-	}
-
-	// 6. DaemonSet (conflict-safe create or guard existing scheduling)
-	dsClient := r.client.AppsV1().DaemonSets(ns)
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existingDS, err := dsClient.Get(ctx, manifests.VolcanoDaemonSetName, metav1.GetOptions{})
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				return err
-			}
-			_, err = dsClient.Create(ctx, manifests.BuildVolcanoDaemonSet(ns, r.cfg.VolcanoImage, runtimeClass), metav1.CreateOptions{})
-			if apierrors.IsAlreadyExists(err) {
-				return apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "daemonsets"}, manifests.VolcanoDaemonSetName, err)
-			}
-			return err
-		}
-
-		updatedDS := existingDS.DeepCopy()
-		if manifests.EnsureVolcanoSchedulingGuard(updatedDS) {
-			_, err = dsClient.Update(ctx, updatedDS, metav1.UpdateOptions{})
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("reconcile %s daemonset: %w", manifests.VolcanoDaemonSetName, err)
-	}
-
-	return nil
-}
-
-func (r *Reconciler) reconcileVolcanoNodeConfigMap(ctx context.Context, nodeName string, vgpuCfg api.VGPUConfig) error {
-	cmClient := r.client.CoreV1().ConfigMaps(r.cfg.Namespace)
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existingNodeCM, err := cmClient.Get(ctx, manifests.VolcanoNodeConfigMapName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if apierrors.IsNotFound(err) {
-			existingNodeCM = nil
-		}
-
-		desiredNodeCM, err := manifests.BuildVolcanoNodeConfigMap(r.cfg.Namespace, existingNodeCM, nodeName, vgpuCfg)
-		if err != nil {
-			return err
-		}
-
-		if existingNodeCM == nil {
-			_, err := cmClient.Create(ctx, desiredNodeCM, metav1.CreateOptions{})
-			if apierrors.IsAlreadyExists(err) {
-				// Concurrent switch created the ConfigMap first; convert to Conflict so RetryOnConflict merges our entry.
-				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, manifests.VolcanoNodeConfigMapName, err)
-			}
-			return err
-		}
-
-		// Skip no-op updates to avoid unnecessary ConfigMap write churn on polling loops.
-		if existingNodeCM.Data["config.json"] == desiredNodeCM.Data["config.json"] {
-			return nil
-		}
-		_, err = cmClient.Update(ctx, desiredNodeCM, metav1.UpdateOptions{})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("reconcile %s configmap: %w", manifests.VolcanoNodeConfigMapName, err)
-	}
-	return nil
-}
-
-func (r *Reconciler) findExternalNvidiaPluginPodOnNode(ctx context.Context, nodeName string) (string, error) {
-	podList, err := r.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
-	})
-	if err != nil {
-		return "", fmt.Errorf("list pods on node %q for external plugin check: %w", nodeName, err)
-	}
-	for i := range podList.Items {
-		pod := &podList.Items[i]
-		if pod.Spec.NodeName != nodeName {
-			continue
-		}
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		// Skip the managed passthrough plugin pod in r.cfg.Namespace.
-		if pod.Namespace == r.cfg.Namespace && pod.Labels[r.cfg.PassthroughPodLabelKey] == r.cfg.PassthroughPodLabelValue {
-			continue
-		}
-		if manifests.IsNvidiaPassthroughPod(pod, r.cfg.PassthroughPodLabelKey, r.cfg.PassthroughPodLabelValue) {
-			return fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), nil
-		}
-	}
-	return "", nil
-}
-
-func (r *Reconciler) hasPluginPodOnNode(ctx context.Context, nodeName, labelKey, labelVal string) (bool, error) {
-	podList, err := r.client.CoreV1().Pods(r.cfg.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(labels.Set{labelKey: labelVal}).String(),
-		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
-	})
-	if err != nil {
-		return false, fmt.Errorf("list plugin pods (%s=%s) on node %q: %w", labelKey, labelVal, nodeName, err)
-	}
-	for i := range podList.Items {
-		pod := &podList.Items[i]
-		if pod.Spec.NodeName != nodeName {
-			continue
-		}
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
-func (r *Reconciler) isVolcanoReadyOnNode(ctx context.Context, node *corev1.Node) (bool, error) {
-	qty, ok := node.Status.Allocatable[checker.ResourceVolcanoVGPUNum]
-	if !ok || qty.Cmp(resource.MustParse("0")) <= 0 {
-		return false, nil
-	}
-
-	podList, err := r.client.CoreV1().Pods(r.cfg.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(labels.Set{
-			manifests.VolcanoPodLabelKey: manifests.VolcanoPodLabelValue,
-		}).String(),
-		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", node.Name).String(),
-	})
-	if err != nil {
-		return false, fmt.Errorf("list volcano pods on node %q: %w", node.Name, err)
-	}
-
-	for i := range podList.Items {
-		pod := &podList.Items[i]
-		if pod.Spec.NodeName != node.Name {
-			continue
-		}
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		if pod.Status.Phase != corev1.PodRunning {
-			continue
-		}
-		for _, cond := range pod.Status.Conditions {
-			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
 func (r *Reconciler) status(
 	req api.SwitchRequest,
 	currentMode api.GPUMode,
@@ -875,20 +563,4 @@ func (r *Reconciler) status(
 		OccupyingPods: occupyingPods,
 		UpdatedAt:     r.now(),
 	}
-}
-
-func currentNodeMode(node *corev1.Node) api.GPUMode {
-	if node == nil {
-		return ""
-	}
-	if mode := api.GPUMode(node.Labels[api.NodeGPUModeLabel]); mode != "" {
-		return mode
-	}
-	if qty, ok := node.Status.Allocatable[checker.ResourceVolcanoVGPUNum]; ok && qty.Cmp(resource.MustParse("0")) > 0 {
-		return api.GPUModeVGPU
-	}
-	if qty, ok := node.Status.Allocatable[checker.ResourceNvidiaGPU]; ok && qty.Cmp(resource.MustParse("0")) > 0 {
-		return api.GPUModePassthrough
-	}
-	return ""
 }

@@ -41,10 +41,33 @@ type DeviceProfileSpec struct {
 	Components  []ComponentSpec `json:"components"`
 }
 
-// ProfileMatch specifies which node architecture and accelerator vendor activate a profile.
+// ProfileMatch specifies which node architecture, accelerator vendor, and optional device mode activate a profile.
 type ProfileMatch struct {
-	Arch   CPUArch           `json:"arch"`
-	Vendor AcceleratorVendor `json:"vendor"`
+	Arch         CPUArch           `json:"arch"`
+	Vendor       AcceleratorVendor `json:"vendor"`
+	// Mode optionally scopes a profile to a specific device mode (e.g., "passthrough", "vgpu", "vnpu").
+	// When omitted, defaults to "passthrough".
+	Mode GPUMode `json:"mode,omitempty"`
+	// ModeLabelKey optionally overrides the node label key inspected for Mode matching
+	// (defaults to NodeDeviceModeLabel(Vendor)).
+	ModeLabelKey string `json:"modeLabelKey,omitempty"`
+}
+
+// EffectiveMode returns the normalized device mode for this profile (defaults to passthrough).
+func (m ProfileMatch) EffectiveMode() GPUMode {
+	s := strings.TrimSpace(string(m.Mode))
+	if s == "" {
+		return GPUModePassthrough
+	}
+	return GPUMode(s)
+}
+
+// EffectiveModeLabelKey returns the node label key tracking device mode for this profile's vendor.
+func (m ProfileMatch) EffectiveModeLabelKey() string {
+	if k := strings.TrimSpace(m.ModeLabelKey); k != "" {
+		return k
+	}
+	return NodeDeviceModeLabel(m.Vendor)
 }
 
 // ComponentSpec defines a Kubernetes workload component belonging to a device stack profile.
@@ -258,8 +281,17 @@ func (cfg DeviceStackConfig) Validate(allowedPluginNamespace ...string) error {
 	return nil
 }
 
-// MatchProfiles returns all configured profiles matching the reported node hardware, sorted by profile name.
+// MatchProfiles returns all configured passthrough/default profiles matching the reported node hardware, sorted by profile name.
 func (cfg DeviceStackConfig) MatchProfiles(report NodeHardwareReport) []DeviceProfileSpec {
+	return cfg.MatchProfilesForNode(report, nil)
+}
+
+// MatchProfilesForNode returns all configured profiles matching the reported node hardware AND
+// the node's current per-vendor device mode labels. When a node has a mode label set to a virtualized
+// mode (e.g., vgpu/vnpu) and an explicit profile exists for that mode, only the virtualized profile
+// is matched; if no explicit virtualized profile exists, the passthrough profile is still returned
+// so DeviceStack can report a clean Skipped(NodeInVirtualizedMode) status instead of Unsupported.
+func (cfg DeviceStackConfig) MatchProfilesForNode(report NodeHardwareReport, nodeLabels map[string]string) []DeviceProfileSpec {
 	vendors := report.Vendors()
 	if len(vendors) == 0 {
 		return nil
@@ -268,12 +300,51 @@ func (cfg DeviceStackConfig) MatchProfiles(report NodeHardwareReport) []DevicePr
 	for _, v := range vendors {
 		vendorSet[v] = struct{}{}
 	}
+
+	// First pass: check whether an explicit profile exists for each (arch, vendor, activeNodeMode).
+	hasExplicitForMode := make(map[AcceleratorVendor]bool)
+	for _, p := range cfg.Profiles {
+		if p.Match.Arch != report.Arch {
+			continue
+		}
+		if _, ok := vendorSet[p.Match.Vendor]; !ok {
+			continue
+		}
+		nodeMode := GPUModePassthrough
+		if nodeLabels != nil {
+			if raw := strings.TrimSpace(nodeLabels[p.Match.EffectiveModeLabelKey()]); raw != "" {
+				nodeMode = GPUMode(raw)
+			}
+		}
+		if nodeMode != GPUModePassthrough && p.Match.EffectiveMode() == nodeMode {
+			hasExplicitForMode[p.Match.Vendor] = true
+		}
+	}
+
 	var matched []DeviceProfileSpec
 	for _, p := range cfg.Profiles {
-		if p.Match.Arch == report.Arch {
-			if _, ok := vendorSet[p.Match.Vendor]; ok {
+		if p.Match.Arch != report.Arch {
+			continue
+		}
+		if _, ok := vendorSet[p.Match.Vendor]; !ok {
+			continue
+		}
+		nodeMode := GPUModePassthrough
+		if nodeLabels != nil {
+			if raw := strings.TrimSpace(nodeLabels[p.Match.EffectiveModeLabelKey()]); raw != "" {
+				nodeMode = GPUMode(raw)
+			}
+		}
+		profMode := p.Match.EffectiveMode()
+		if hasExplicitForMode[p.Match.Vendor] {
+			if profMode == nodeMode {
 				matched = append(matched, p)
 			}
+			continue
+		}
+		// Default fallback: match passthrough profiles (which will cleanly skip during switching/virtualized modes).
+		if profMode == GPUModePassthrough {
+			matched = append(matched, p)
 		}
 	}
 	sort.Slice(matched, func(i, j int) bool { return matched[i].Name < matched[j].Name })

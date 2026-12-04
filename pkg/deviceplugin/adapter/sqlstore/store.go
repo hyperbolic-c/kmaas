@@ -38,10 +38,12 @@ CREATE TABLE IF NOT EXISTS maas_dp_node_switch_desired (
     cluster_id           TEXT NOT NULL,
     node_name            TEXT NOT NULL,
     task_id              TEXT NOT NULL,
+    vendor               TEXT NOT NULL DEFAULT 'nvidia',
     target_mode          TEXT NOT NULL,
     uninstall_strategy   TEXT NOT NULL DEFAULT '',
     cordon_during_switch BOOLEAN,
     vgpu_config          JSONB,
+    mode_config          JSONB,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (cluster_id, node_name)
 );
@@ -173,16 +175,18 @@ func (s *Store) UpsertNodeSwitchTask(ctx context.Context, clusterID string, req 
 	now := time.Now().UTC()
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO maas_dp_node_switch_desired
-			(cluster_id, node_name, task_id, target_mode, uninstall_strategy, cordon_during_switch, vgpu_config, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			(cluster_id, node_name, task_id, vendor, target_mode, uninstall_strategy, cordon_during_switch, vgpu_config, mode_config, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (cluster_id, node_name) DO UPDATE SET
 			task_id              = EXCLUDED.task_id,
+			vendor               = EXCLUDED.vendor,
 			target_mode          = EXCLUDED.target_mode,
 			uninstall_strategy   = EXCLUDED.uninstall_strategy,
 			cordon_during_switch = EXCLUDED.cordon_during_switch,
 			vgpu_config          = EXCLUDED.vgpu_config,
+			mode_config          = EXCLUDED.mode_config,
 			updated_at           = EXCLUDED.updated_at
-	`, clusterID, req.NodeName, req.TaskID, string(req.TargetMode), string(req.UninstallStrategy), cordon, nullableBytes(vgpuRaw), now)
+	`, clusterID, req.NodeName, req.TaskID, string(req.EffectiveVendor()), string(req.TargetMode), string(req.UninstallStrategy), cordon, nullableBytes(vgpuRaw), nullableBytes(req.ModeConfig), now)
 	if err != nil {
 		return "", fmt.Errorf("upsert node switch desired: %w", err)
 	}
@@ -726,7 +730,7 @@ func loadClusterDesiredTx(ctx context.Context, tx *sql.Tx, clusterID string) (*a
 
 func loadNodeTasksTx(ctx context.Context, tx *sql.Tx, clusterID string) ([]api.SwitchRequest, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT node_name, task_id, target_mode, uninstall_strategy, cordon_during_switch, vgpu_config
+		SELECT node_name, task_id, vendor, target_mode, uninstall_strategy, cordon_during_switch, vgpu_config, mode_config
 		FROM maas_dp_node_switch_desired
 		WHERE cluster_id = $1
 		ORDER BY node_name ASC
@@ -739,20 +743,23 @@ func loadNodeTasksTx(ctx context.Context, tx *sql.Tx, clusterID string) ([]api.S
 	var tasks []api.SwitchRequest
 	for rows.Next() {
 		var (
-			nodeName  string
-			taskID    string
-			mode      string
-			strategy  string
-			cordon    sql.NullBool
-			vgpuRaw   []byte
+			nodeName string
+			taskID   string
+			vendor   string
+			mode     string
+			strategy string
+			cordon   sql.NullBool
+			vgpuRaw  []byte
+			modeRaw  []byte
 		)
-		if err := rows.Scan(&nodeName, &taskID, &mode, &strategy, &cordon, &vgpuRaw); err != nil {
+		if err := rows.Scan(&nodeName, &taskID, &vendor, &mode, &strategy, &cordon, &vgpuRaw, &modeRaw); err != nil {
 			return nil, err
 		}
 		req := api.SwitchRequest{
 			TaskID:            taskID,
 			ClusterID:         clusterID,
 			NodeName:          nodeName,
+			Vendor:            api.AcceleratorVendor(vendor),
 			TargetMode:        api.GPUMode(mode),
 			UninstallStrategy: api.UninstallStrategy(strategy),
 		}
@@ -766,6 +773,9 @@ func loadNodeTasksTx(ctx context.Context, tx *sql.Tx, clusterID string) ([]api.S
 				return nil, fmt.Errorf("unmarshal vgpu_config for node %q: %w", nodeName, err)
 			}
 			req.VGPUConfig = &vc
+		}
+		if len(modeRaw) > 0 {
+			req.ModeConfig = append(json.RawMessage(nil), modeRaw...)
 		}
 		tasks = append(tasks, req)
 	}

@@ -337,7 +337,14 @@ var excludedPassthroughModes = []string{
 // excludes nodes labeled with maas.sangfor.com/gpu-mode in [switching, vgpu].
 // It preserves existing affinity terms and returns true only if ds was modified.
 func EnsureExcludeVGPUNodesAffinity(ds *appsv1.DaemonSet) bool {
-	if ds == nil {
+	return EnsureExcludeDeviceModesAffinity(ds, api.NodeGPUModeLabel, excludedPassthroughModes)
+}
+
+// EnsureExcludeDeviceModesAffinity mutates ds in place so that every NodeSelectorTerm
+// excludes nodes whose modeLabelKey is in excludedModes (e.g., [switching, vgpu, vnpu]).
+// Existing NodeAffinity terms are preserved; returns true only if ds was modified.
+func EnsureExcludeDeviceModesAffinity(ds *appsv1.DaemonSet, modeLabelKey string, excludedModes []string) bool {
+	if ds == nil || strings.TrimSpace(modeLabelKey) == "" || len(excludedModes) == 0 {
 		return false
 	}
 
@@ -354,9 +361,9 @@ func EnsureExcludeVGPUNodesAffinity(ds *appsv1.DaemonSet) bool {
 
 	selector := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
 	wantReq := corev1.NodeSelectorRequirement{
-		Key:      api.NodeGPUModeLabel,
+		Key:      modeLabelKey,
 		Operator: corev1.NodeSelectorOpNotIn,
-		Values:   append([]string(nil), excludedPassthroughModes...),
+		Values:   mergeUniqueSorted(nil, excludedModes),
 	}
 
 	if len(selector.NodeSelectorTerms) == 0 {
@@ -372,9 +379,9 @@ func EnsureExcludeVGPUNodesAffinity(ds *appsv1.DaemonSet) bool {
 		found := false
 		for j := range term.MatchExpressions {
 			expr := &term.MatchExpressions[j]
-			if expr.Key == api.NodeGPUModeLabel && expr.Operator == corev1.NodeSelectorOpNotIn {
+			if expr.Key == modeLabelKey && expr.Operator == corev1.NodeSelectorOpNotIn {
 				found = true
-				merged := mergeUniqueSorted(expr.Values, excludedPassthroughModes)
+				merged := mergeUniqueSorted(expr.Values, excludedModes)
 				if !reflect.DeepEqual(expr.Values, merged) {
 					expr.Values = merged
 					changed = true

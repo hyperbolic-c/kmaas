@@ -1,17 +1,23 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/url"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
-	// NodeGPUModeLabel tracks the GPU virtualization mode managed by MaaS on a node.
+	// NodeGPUModeLabel tracks the GPU virtualization mode managed by MaaS on an NVIDIA node.
 	NodeGPUModeLabel = "maas.sangfor.com/gpu-mode"
+	// NodeDeviceModeLabelPrefix prefixes vendor-scoped device mode labels for non-NVIDIA accelerators
+	// (e.g., "maas.sangfor.com/device-mode-ascend") so heterogeneous nodes never collide.
+	NodeDeviceModeLabelPrefix = "maas.sangfor.com/device-mode-"
 
 	// DefaultOperatingMode is the default Volcano vGPU operating mode.
 	DefaultOperatingMode = "hami-core"
@@ -25,14 +31,32 @@ const (
 	DefaultMIGStrategy = "none"
 )
 
-// GPUMode represents the GPU allocation mode of a Kubernetes node.
+// NodeDeviceModeLabel returns the canonical Kubernetes node label key tracking virtualization mode
+// for vendor. NVIDIA uses the legacy "maas.sangfor.com/gpu-mode" for full backward compatibility;
+// other vendors use "maas.sangfor.com/device-mode-<vendor>".
+func NodeDeviceModeLabel(vendor AcceleratorVendor) string {
+	v := strings.TrimSpace(string(vendor))
+	if v == "" || AcceleratorVendor(v) == VendorNVIDIA {
+		return NodeGPUModeLabel
+	}
+	return NodeDeviceModeLabelPrefix + v
+}
+
+// GPUMode represents the accelerator allocation/virtualization mode of a Kubernetes node.
 type GPUMode string
 
 const (
 	GPUModePassthrough GPUMode = "passthrough"
 	GPUModeVGPU        GPUMode = "vgpu"
+	GPUModeVNPU        GPUMode = "vnpu"
 	GPUModeSwitching   GPUMode = "switching"
 )
+
+// IsVirtualized reports whether m represents a virtualized/shared accelerator mode (e.g., vgpu, vnpu).
+func (m GPUMode) IsVirtualized() bool {
+	s := strings.TrimSpace(string(m))
+	return s != "" && GPUMode(s) != GPUModePassthrough && GPUMode(s) != GPUModeSwitching
+}
 
 // UninstallStrategy defines how the old passthrough device plugin is removed.
 type UninstallStrategy string
@@ -89,7 +113,9 @@ func (p SwitchPhase) IsTerminal() bool {
 
 const (
 	ReasonNonNvidiaGPU          = "NonNvidiaGPU"
+	ReasonHardwareMismatch      = "HardwareMismatch"
 	ReasonGPUInUse              = "GPUInUse"
+	ReasonDeviceInUse           = "DeviceInUse"
 	ReasonExternalPluginManaged = "ExternalPluginManaged"
 	ReasonUnsupportedTransition = "UnsupportedTransition"
 	ReasonNodeNotFound          = "NodeNotFound"
@@ -109,15 +135,29 @@ type VGPUConfig struct {
 	MIGStrategy         string  `json:"migStrategy,omitempty"`
 }
 
-// SwitchRequest represents a desired GPU mode transition for a single node.
+// SwitchRequest represents a desired accelerator mode transition for a single node
+// (e.g., NVIDIA passthrough -> vgpu, Ascend NPU passthrough -> vnpu).
 type SwitchRequest struct {
 	TaskID             string            `json:"taskId,omitempty"`
 	ClusterID          string            `json:"clusterId,omitempty"`
 	NodeName           string            `json:"nodeName"`
+	Vendor             AcceleratorVendor `json:"vendor,omitempty"`
 	TargetMode         GPUMode           `json:"targetMode"`
 	UninstallStrategy  UninstallStrategy `json:"uninstallStrategy,omitempty"`
 	CordonDuringSwitch *bool             `json:"cordonDuringSwitch,omitempty"`
 	VGPUConfig         *VGPUConfig       `json:"vgpuConfig,omitempty"`
+	// ModeConfig carries vendor-specific virtualization parameters (e.g., Ascend vNPU template)
+	// parsed and validated by the registered ModeSwitchDriver.
+	ModeConfig json.RawMessage `json:"modeConfig,omitempty"`
+}
+
+// EffectiveVendor returns the target accelerator vendor, defaulting to nvidia for backward compatibility.
+func (r SwitchRequest) EffectiveVendor() AcceleratorVendor {
+	v := strings.TrimSpace(string(r.Vendor))
+	if v == "" {
+		return VendorNVIDIA
+	}
+	return AcceleratorVendor(v)
 }
 
 // Validate checks that the switch request is well-formed and supported.
@@ -126,18 +166,37 @@ func (r SwitchRequest) Validate() error {
 		return errors.New("nodeName is required")
 	}
 
-	switch r.TargetMode {
-	case GPUModeVGPU:
-	case GPUModePassthrough:
-		return errors.New("only switching to vgpu is currently supported; switching back to passthrough is not enabled")
-	default:
-		return fmt.Errorf("invalid targetMode %q: must be %q", r.TargetMode, GPUModeVGPU)
+	vendor := r.EffectiveVendor()
+	if errs := validation.IsValidLabelValue(string(vendor)); len(errs) > 0 {
+		return fmt.Errorf("invalid vendor %q: %s", vendor, strings.Join(errs, "; "))
+	}
+
+	if vendor == VendorNVIDIA {
+		switch r.TargetMode {
+		case GPUModeVGPU:
+		case GPUModePassthrough:
+			return errors.New("only switching to vgpu is currently supported; switching back to passthrough is not enabled")
+		default:
+			return fmt.Errorf("invalid targetMode %q: must be %q", r.TargetMode, GPUModeVGPU)
+		}
+	} else {
+		tm := strings.TrimSpace(string(r.TargetMode))
+		if tm == "" || GPUMode(tm) == GPUModeSwitching {
+			return fmt.Errorf("invalid targetMode %q for vendor %q", r.TargetMode, vendor)
+		}
+		if errs := validation.IsValidLabelValue(tm); len(errs) > 0 {
+			return fmt.Errorf("invalid targetMode %q: %s", tm, strings.Join(errs, "; "))
+		}
 	}
 
 	switch r.EffectiveUninstallStrategy() {
 	case UninstallStrategyNodeScoped, UninstallStrategyDeleteDaemonSet:
 	default:
 		return fmt.Errorf("invalid uninstallStrategy %q", r.UninstallStrategy)
+	}
+
+	if len(r.ModeConfig) > 0 && !json.Valid(r.ModeConfig) {
+		return errors.New("modeConfig must be valid JSON")
 	}
 
 	if r.VGPUConfig != nil {

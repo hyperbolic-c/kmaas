@@ -332,7 +332,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 		log.Printf("[maas-manager] warning: device-stack orphan GC failed: %v", err)
 	}
 
-	matched := stackCfg.MatchProfiles(report)
+	matched := stackCfg.MatchProfilesForNode(report, node.Labels)
 	matchedNames := make([]string, 0, len(matched))
 	for _, p := range matched {
 		matchedNames = append(matchedNames, p.Name)
@@ -426,7 +426,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 			}
 
 			totalCount++
-			cs, compRequeue, err := r.reconcileComponent(ctx, node, profile.Name, comp, nowTime)
+			cs, compRequeue, err := r.reconcileComponent(ctx, node, profile, comp, nowTime)
 			if err != nil {
 				hasFailed = true
 				cs = v1alpha1.ComponentState{
@@ -446,7 +446,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 			case v1alpha1.ComponentPhaseReady:
 				readyCount++
 			case v1alpha1.ComponentPhaseSkipped:
-				if cs.ReadyOnNode || cs.Reason == "NodeInVGPUMode" || cs.Reason == "PassthroughDeletedBySwitch" || cs.Reason == api.ReasonBootstrapDisabled {
+				if cs.ReadyOnNode || cs.Reason == "NodeInVGPUMode" || cs.Reason == "NodeInVirtualizedMode" || cs.Reason == "PassthroughDeletedBySwitch" || cs.Reason == api.ReasonBootstrapDisabled {
 					readyCount++
 				} else {
 					hasSkippedNotReady = true
@@ -502,10 +502,11 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 func (r *Reconciler) reconcileComponent(
 	ctx context.Context,
 	node *corev1.Node,
-	profileName string,
+	profile DeviceProfileSpec,
 	comp ComponentSpec,
 	nowTime metav1.Time,
 ) (v1alpha1.ComponentState, bool, error) {
+	profileName := profile.Name
 	if tmpl := strings.TrimSpace(comp.Template); tmpl != "" && len(r.cfg.ComponentInstallers) > 0 {
 		if installer, ok := r.cfg.ComponentInstallers[tmpl]; ok && installer != nil {
 			return installer.Reconcile(ctx, node, profileName, comp, nowTime)
@@ -513,6 +514,28 @@ func (r *Reconciler) reconcileComponent(
 	}
 	if comp.Template == TemplateNvidiaPassthrough {
 		return r.reconcileNvidiaPassthroughComponent(ctx, node, profileName, comp, nowTime)
+	}
+
+	// Mode-awareness for all non-NVIDIA passthrough components (e.g., Ascend NPU, Hygon DCU):
+	// when a node is actively switching or already running in a virtualized mode (vgpu/vnpu),
+	// skip reconciling the passthrough plugin so DeviceStack never fights ModeSwitchDriver.
+	if profile.Match.EffectiveMode() == api.GPUModePassthrough {
+		modeLabelKey := profile.Match.EffectiveModeLabelKey()
+		nodeMode := api.GPUMode(strings.TrimSpace(node.Labels[modeLabelKey]))
+		if nodeMode == api.GPUModeSwitching || nodeMode.IsVirtualized() {
+			return v1alpha1.ComponentState{
+				Name:               comp.Name,
+				Profile:            profileName,
+				Kind:               comp.EffectiveKind(),
+				Namespace:          comp.EffectiveNamespace(r.cfg.PluginNamespace),
+				ResourceName:       comp.EffectiveResourceName(),
+				Image:              comp.Image,
+				Phase:              v1alpha1.ComponentPhaseSkipped,
+				Reason:             "NodeInVirtualizedMode",
+				Message:            fmt.Sprintf("node %q is in %s mode (%s); skipping passthrough component", node.Name, nodeMode, modeLabelKey),
+				LastTransitionTime: &nowTime,
+			}, false, nil
+		}
 	}
 
 	ns := comp.EffectiveNamespace(r.cfg.PluginNamespace)
@@ -524,7 +547,7 @@ func (r *Reconciler) reconcileComponent(
 		return v1alpha1.ComponentState{}, false, err
 	}
 
-	desiredDS := BuildComponentDaemonSet(profileName, comp, r.cfg.PluginNamespace, r.cfg.PassthroughNodeSelector, r.cfg.PassthroughFailOnInitError)
+	desiredDS := BuildProfileComponentDaemonSet(profile, comp, r.cfg.PluginNamespace, r.cfg.PassthroughNodeSelector, r.cfg.PassthroughFailOnInitError)
 	wantHash := desiredDS.Spec.Template.Annotations[AnnotationComponentConfigHash]
 
 	var activeDS *appsv1.DaemonSet

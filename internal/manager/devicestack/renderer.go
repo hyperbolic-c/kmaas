@@ -99,6 +99,39 @@ func BuildComponentClusterRoleBinding(profileName string, comp ComponentSpec, fa
 	}
 }
 
+var excludedModesForPassthrough = []string{
+	string(api.GPUModeSwitching),
+	string(api.GPUModeVGPU),
+	string(api.GPUModeVNPU),
+}
+
+// BuildProfileComponentDaemonSet renders a Kubernetes DaemonSet for a profile component
+// with automatic device-mode scheduling guards so passthrough and virtualized plugins
+// (e.g., Ascend passthrough vs vNPU) coexist cleanly without fighting each other.
+func BuildProfileComponentDaemonSet(
+	profile DeviceProfileSpec,
+	comp ComponentSpec,
+	fallbackNamespace string,
+	passthroughNodeSelector map[string]string,
+	passthroughFailOnInitErr bool,
+) *appsv1.DaemonSet {
+	ds := BuildComponentDaemonSet(profile.Name, comp, fallbackNamespace, passthroughNodeSelector, passthroughFailOnInitErr)
+	if comp.Template == TemplateNvidiaPassthrough {
+		return ds
+	}
+	modeLabelKey := profile.Match.EffectiveModeLabelKey()
+	profMode := profile.Match.EffectiveMode()
+	if profMode == api.GPUModePassthrough {
+		manifests.EnsureExcludeDeviceModesAffinity(ds, modeLabelKey, excludedModesForPassthrough)
+	} else {
+		if ds.Spec.Template.Spec.NodeSelector == nil {
+			ds.Spec.Template.Spec.NodeSelector = map[string]string{}
+		}
+		ds.Spec.Template.Spec.NodeSelector[modeLabelKey] = string(profMode)
+	}
+	return ds
+}
+
 // BuildComponentDaemonSet renders a Kubernetes DaemonSet for a profile component.
 // Non-NVIDIA components are scoped to maas.sangfor.com/profile-<profileName>=true.
 // Canonical NVIDIA passthrough DaemonSet keeps cluster-wide scheduling (never narrowing

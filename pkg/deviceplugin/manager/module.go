@@ -126,6 +126,12 @@ func NewModule(opts Options) (*Module, error) {
 	}
 
 	if opts.Features.GPUModeSwitch {
+		var switchDrivers []reconciler.ModeSwitchDriver
+		for _, d := range opts.SwitchDrivers {
+			if d != nil {
+				switchDrivers = append(switchDrivers, d)
+			}
+		}
 		rec := reconciler.New(opts.KubeClient, reconciler.Config{
 			Namespace:        opts.PluginNamespace,
 			VolcanoImage:     opts.Defaults.VolcanoImage,
@@ -135,6 +141,7 @@ func NewModule(opts Options) (*Module, error) {
 			PassthroughMu:    m.passthroughMu,
 			GPUDetector:      opts.GPUDetector,
 			Occupancy:        opts.OccupancyChecker,
+			SwitchDrivers:    switchDrivers,
 			Clock:            opts.Clock,
 		})
 		worker := reconciler.NewWorker(rec, func(_ context.Context, st api.SwitchStatus) {
