@@ -43,8 +43,8 @@ type DeviceProfileSpec struct {
 
 // ProfileMatch specifies which node architecture, accelerator vendor, and optional device mode activate a profile.
 type ProfileMatch struct {
-	Arch         CPUArch           `json:"arch"`
-	Vendor       AcceleratorVendor `json:"vendor"`
+	Arch   CPUArch           `json:"arch"`
+	Vendor AcceleratorVendor `json:"vendor"`
 	// Mode optionally scopes a profile to a specific device mode (e.g., "passthrough", "vgpu", "vnpu").
 	// When omitted, defaults to "passthrough".
 	Mode GPUMode `json:"mode,omitempty"`

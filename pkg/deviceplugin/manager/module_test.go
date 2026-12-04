@@ -132,12 +132,12 @@ func TestManagerResumesInterruptedHydratedTaskAndRetriesReporter(t *testing.T) {
 }
 
 type sampleVNPUPlugin struct {
-	rt          dpmanager.PluginRuntime
-	ready       atomic.Bool
-	applyCount  atomic.Int32
-	hwCount     atomic.Int32
-	mu          sync.Mutex
-	lastMode    string
+	rt         dpmanager.PluginRuntime
+	ready      atomic.Bool
+	applyCount atomic.Int32
+	hwCount    atomic.Int32
+	mu         sync.Mutex
+	lastMode   string
 }
 
 func (p *sampleVNPUPlugin) Name() string { return "ascend-vnpu" }
@@ -197,7 +197,9 @@ func TestManagerCustomPluginRegistryExtensionsAndHardwareFanOut(t *testing.T) {
 		t.Fatalf("dpcontroller.NewModule: %v", err)
 	}
 	ctrl.RegisterPluginValidator("ascend-vnpu", func(raw json.RawMessage) error {
-		var s struct{ Template string `json:"template"` }
+		var s struct {
+			Template string `json:"template"`
+		}
 		if err := json.Unmarshal(raw, &s); err != nil || s.Template == "" {
 			return errors.New("template is required")
 		}

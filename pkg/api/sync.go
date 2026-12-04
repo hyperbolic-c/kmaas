@@ -40,13 +40,13 @@ func (s PassthroughBootstrapSpec) Validate() error {
 // In the pull-sync framework model, maas-controller writes this state to PostgreSQL and
 // compute-cluster maas-manager pulls it periodically to converge Kubernetes workloads.
 type ClusterDesiredState struct {
-	ClusterID            string                     `json:"clusterId"`
-	Revision             string                     `json:"revision,omitempty"`
-	UpdatedAt            time.Time                  `json:"updatedAt,omitempty"`
-	PassthroughBootstrap *PassthroughBootstrapSpec  `json:"passthroughBootstrap,omitempty"`
-	PluginUpgrade        *PluginUpgradeSpec         `json:"pluginUpgrade,omitempty"`
-	DeviceStack          *DeviceStackConfig         `json:"deviceStack,omitempty"`
-	NodeGPUModeTasks     []SwitchRequest            `json:"nodeGpuModeTasks,omitempty"`
+	ClusterID            string                    `json:"clusterId"`
+	Revision             string                    `json:"revision,omitempty"`
+	UpdatedAt            time.Time                 `json:"updatedAt,omitempty"`
+	PassthroughBootstrap *PassthroughBootstrapSpec `json:"passthroughBootstrap,omitempty"`
+	PluginUpgrade        *PluginUpgradeSpec        `json:"pluginUpgrade,omitempty"`
+	DeviceStack          *DeviceStackConfig        `json:"deviceStack,omitempty"`
+	NodeGPUModeTasks     []SwitchRequest           `json:"nodeGpuModeTasks,omitempty"`
 	// Extensions carries per-plugin desired configurations keyed by plugin name so new
 	// device-plugin reconciliation mechanisms can be added without modifying core structs or PG schemas.
 	Extensions map[string]json.RawMessage `json:"extensions,omitempty"`

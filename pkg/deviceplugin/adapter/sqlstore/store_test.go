@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -427,5 +429,27 @@ func TestSQLStoreRoundTripAndGuards(t *testing.T) {
 	stacks, err := store.ListNodeDeviceStacks(ctx, clusterID)
 	if err != nil || len(stacks) != 1 || stacks[0].ProfilesSummary != "c86-hygon" {
 		t.Fatalf("unexpected device stacks: %+v err=%v", stacks, err)
+	}
+}
+
+func TestSchemaSQLMatchesDeployFile(t *testing.T) {
+	deployPath := filepath.Join("..", "..", "..", "..", "deploy", "sql", "device_plugin_schema.sql")
+	raw, err := os.ReadFile(deployPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", deployPath, err)
+	}
+	normalize := func(s string) string {
+		var lines []string
+		for _, line := range strings.Split(s, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+				continue
+			}
+			lines = append(lines, trimmed)
+		}
+		return strings.Join(lines, "\n")
+	}
+	if got, want := normalize(SchemaSQL), normalize(string(raw)); got != want {
+		t.Fatalf("sqlstore.SchemaSQL drifted from deploy/sql/device_plugin_schema.sql:\ngot:\n%s\n\nwant:\n%s", got, want)
 	}
 }

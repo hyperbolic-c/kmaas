@@ -13,14 +13,20 @@ import (
 )
 
 type memDocBackend struct {
-	mu       sync.RWMutex
-	desired  map[string]struct{ rev string; raw []byte }
+	mu      sync.RWMutex
+	desired map[string]struct {
+		rev string
+		raw []byte
+	}
 	observed map[string][]byte
 }
 
 func newMemDocBackend() *memDocBackend {
 	return &memDocBackend{
-		desired:  map[string]struct{ rev string; raw []byte }{},
+		desired: map[string]struct {
+			rev string
+			raw []byte
+		}{},
 		observed: map[string][]byte{},
 	}
 }
@@ -35,7 +41,10 @@ func (b *memDocBackend) GetDesiredDocument(_ context.Context, clusterID string) 
 func (b *memDocBackend) UpsertDesiredDocument(_ context.Context, clusterID, revision string, payload []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.desired[clusterID] = struct{ rev string; raw []byte }{rev: revision, raw: append([]byte(nil), payload...)}
+	b.desired[clusterID] = struct {
+		rev string
+		raw []byte
+	}{rev: revision, raw: append([]byte(nil), payload...)}
 	return nil
 }
 
