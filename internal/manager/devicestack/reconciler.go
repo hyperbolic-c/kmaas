@@ -21,8 +21,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/yaml"
 )
 
 // ErrNodeDeleted is returned when the reported Kubernetes Node no longer exists
@@ -30,6 +32,19 @@ import (
 var ErrNodeDeleted = errors.New("node no longer exists")
 
 var zeroQuantity = resource.MustParse("0")
+
+// ComponentInstaller allows custom per-template reconciliation/installation logic
+// (e.g., multi-resource stacks, CRDs, or vendor-specific installers) to be plugged into
+// devicestack.Reconciler without modifying core reconciliation code.
+type ComponentInstaller interface {
+	Reconcile(
+		ctx context.Context,
+		node *corev1.Node,
+		profileName string,
+		comp ComponentSpec,
+		now metav1.Time,
+	) (v1alpha1.ComponentState, bool, error)
+}
 
 // Config configures the multi-architecture DeviceStack reconciler.
 type Config struct {
@@ -44,6 +59,7 @@ type Config struct {
 	PassthroughNodeSelector       map[string]string
 	PassthroughFailOnInitError    bool
 	PassthroughMu                 *sync.Mutex
+	ComponentInstallers           map[string]ComponentInstaller
 	RequeueInterval               time.Duration
 	Clock                         func() time.Time
 }
@@ -139,6 +155,69 @@ func (r *Reconciler) EnsureConfigMap(ctx context.Context) (*corev1.ConfigMap, er
 		return nil, fmt.Errorf("create %s/%s configmap: %w", r.cfg.ConfigNamespace, r.cfg.ConfigMapName, err)
 	}
 	return created, nil
+}
+
+// SyncConfig validates desired DeviceStackConfig (e.g., pulled from PG) and idempotently
+// writes it into the cluster's maas-device-stack-config ConfigMap, skipping no-op writes.
+func (r *Reconciler) SyncConfig(ctx context.Context, desired DeviceStackConfig) (bool, error) {
+	if err := desired.Validate(r.cfg.PluginNamespace); err != nil {
+		return false, fmt.Errorf("validate desired device stack config: %w", err)
+	}
+	raw, err := yaml.Marshal(desired)
+	if err != nil {
+		return false, fmt.Errorf("marshal desired device stack config: %w", err)
+	}
+	wantYAML := string(raw)
+
+	cmClient := r.kube.CoreV1().ConfigMaps(r.cfg.ConfigNamespace)
+	changed := false
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing, getErr := cmClient.Get(ctx, r.cfg.ConfigMapName, metav1.GetOptions{})
+		if getErr != nil {
+			if !apierrors.IsNotFound(getErr) {
+				return getErr
+			}
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      r.cfg.ConfigMapName,
+					Namespace: r.cfg.ConfigNamespace,
+					Labels: map[string]string{
+						manifests.LabelManagedBy:      manifests.ManagedByMaasManager,
+						"app.kubernetes.io/component": "device-stack-config",
+					},
+				},
+				Data: map[string]string{
+					ConfigDataKey: wantYAML,
+				},
+			}
+			if _, createErr := cmClient.Create(ctx, cm, metav1.CreateOptions{}); createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, r.cfg.ConfigMapName, createErr)
+				}
+				return createErr
+			}
+			changed = true
+			return nil
+		}
+
+		if existing.Data != nil && existing.Data[ConfigDataKey] == wantYAML {
+			return nil
+		}
+		updated := existing.DeepCopy()
+		if updated.Data == nil {
+			updated.Data = map[string]string{}
+		}
+		updated.Data[ConfigDataKey] = wantYAML
+		if _, updErr := cmClient.Update(ctx, updated, metav1.UpdateOptions{}); updErr != nil {
+			return updErr
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("sync %s/%s configmap: %w", r.cfg.ConfigNamespace, r.cfg.ConfigMapName, err)
+	}
+	return changed, nil
 }
 
 // loadActiveConfig parses maas-device-stack-config and falls back to the last-known-good
@@ -253,7 +332,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 		log.Printf("[maas-manager] warning: device-stack orphan GC failed: %v", err)
 	}
 
-	matched := stackCfg.MatchProfiles(report)
+	matched := stackCfg.MatchProfilesForNode(report, node.Labels)
 	matchedNames := make([]string, 0, len(matched))
 	for _, p := range matched {
 		matchedNames = append(matchedNames, p.Name)
@@ -347,7 +426,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 			}
 
 			totalCount++
-			cs, compRequeue, err := r.reconcileComponent(ctx, node, profile.Name, comp, nowTime)
+			cs, compRequeue, err := r.reconcileComponent(ctx, node, profile, comp, nowTime)
 			if err != nil {
 				hasFailed = true
 				cs = v1alpha1.ComponentState{
@@ -367,7 +446,7 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 			case v1alpha1.ComponentPhaseReady:
 				readyCount++
 			case v1alpha1.ComponentPhaseSkipped:
-				if cs.ReadyOnNode || cs.Reason == "NodeInVGPUMode" || cs.Reason == "PassthroughDeletedBySwitch" || cs.Reason == api.ReasonBootstrapDisabled {
+				if cs.ReadyOnNode || cs.Reason == "NodeInVGPUMode" || cs.Reason == "NodeInVirtualizedMode" || cs.Reason == "PassthroughDeletedBySwitch" || cs.Reason == api.ReasonBootstrapDisabled {
 					readyCount++
 				} else {
 					hasSkippedNotReady = true
@@ -423,12 +502,40 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, report api.NodeHardwareR
 func (r *Reconciler) reconcileComponent(
 	ctx context.Context,
 	node *corev1.Node,
-	profileName string,
+	profile DeviceProfileSpec,
 	comp ComponentSpec,
 	nowTime metav1.Time,
 ) (v1alpha1.ComponentState, bool, error) {
+	profileName := profile.Name
+	if tmpl := strings.TrimSpace(comp.Template); tmpl != "" && len(r.cfg.ComponentInstallers) > 0 {
+		if installer, ok := r.cfg.ComponentInstallers[tmpl]; ok && installer != nil {
+			return installer.Reconcile(ctx, node, profileName, comp, nowTime)
+		}
+	}
 	if comp.Template == TemplateNvidiaPassthrough {
 		return r.reconcileNvidiaPassthroughComponent(ctx, node, profileName, comp, nowTime)
+	}
+
+	// Mode-awareness for all non-NVIDIA passthrough components (e.g., Ascend NPU, Hygon DCU):
+	// when a node is actively switching or already running in a virtualized mode (vgpu/vnpu),
+	// skip reconciling the passthrough plugin so DeviceStack never fights ModeSwitchDriver.
+	if profile.Match.EffectiveMode() == api.GPUModePassthrough {
+		modeLabelKey := profile.Match.EffectiveModeLabelKey()
+		nodeMode := api.GPUMode(strings.TrimSpace(node.Labels[modeLabelKey]))
+		if nodeMode == api.GPUModeSwitching || nodeMode.IsVirtualized() {
+			return v1alpha1.ComponentState{
+				Name:               comp.Name,
+				Profile:            profileName,
+				Kind:               comp.EffectiveKind(),
+				Namespace:          comp.EffectiveNamespace(r.cfg.PluginNamespace),
+				ResourceName:       comp.EffectiveResourceName(),
+				Image:              comp.Image,
+				Phase:              v1alpha1.ComponentPhaseSkipped,
+				Reason:             "NodeInVirtualizedMode",
+				Message:            fmt.Sprintf("node %q is in %s mode (%s); skipping passthrough component", node.Name, nodeMode, modeLabelKey),
+				LastTransitionTime: &nowTime,
+			}, false, nil
+		}
 	}
 
 	ns := comp.EffectiveNamespace(r.cfg.PluginNamespace)
@@ -440,7 +547,7 @@ func (r *Reconciler) reconcileComponent(
 		return v1alpha1.ComponentState{}, false, err
 	}
 
-	desiredDS := BuildComponentDaemonSet(profileName, comp, r.cfg.PluginNamespace, r.cfg.PassthroughNodeSelector, r.cfg.PassthroughFailOnInitError)
+	desiredDS := BuildProfileComponentDaemonSet(profile, comp, r.cfg.PluginNamespace, r.cfg.PassthroughNodeSelector, r.cfg.PassthroughFailOnInitError)
 	wantHash := desiredDS.Spec.Template.Annotations[AnnotationComponentConfigHash]
 
 	var activeDS *appsv1.DaemonSet

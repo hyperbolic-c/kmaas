@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sangfor/maas/internal/agent/collector"
-	"github.com/sangfor/maas/internal/agent/reporter"
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/deviceplugin/adapter/httpbridge"
+	dpagent "github.com/sangfor/maas/pkg/deviceplugin/agent"
 )
 
 func main() {
@@ -34,74 +34,48 @@ func main() {
 	)
 	flag.Parse()
 
-	resolvedNode := strings.TrimSpace(*nodeName)
-	if resolvedNode == "" {
-		if h, err := os.Hostname(); err == nil {
-			resolvedNode = h
-		}
-	}
-	if resolvedNode == "" {
-		log.Fatal("[maas-agent] node name is required (set --node-name or NODE_NAME)")
-	}
 	if strings.TrimSpace(*managerURL) == "" {
 		log.Fatal("[maas-agent] manager-url (MAAS_MANAGER_URL) is required")
-	}
-	if *archOverride != "" && !api.CPUArch(*archOverride).IsValid() {
-		log.Fatalf("[maas-agent] invalid --arch-override %q: must be x86, arm, or c86", *archOverride)
 	}
 	if *reportInterval <= 0 {
 		log.Fatal("[maas-agent] --report-interval must be positive")
 	}
 
-	col := collector.New(collector.Config{
-		ClusterID:     *clusterID,
-		NodeName:      resolvedNode,
-		ProcRoot:      *procRoot,
-		SysfsRoot:     *sysfsRoot,
-		DevRoot:       *devRoot,
-		EtcRoot:       *etcRoot,
-		OSReleasePath: *osReleasePath,
-		ArchOverride:  api.CPUArch(*archOverride),
+	sink := httpbridge.NewAgentHTTPSink(httpbridge.AgentHTTPSinkConfig{
+		ManagerURL:   *managerURL,
+		AuthToken:    *authToken,
+		TokenFile:    *authTokenFile,
+		AgentPodName: *podName,
 	})
-	rep := reporter.NewHTTPReporter(*managerURL, *authToken, nil)
-	rep.TokenFile = *authTokenFile
-	rep.AgentPodName = *podName
+
+	mod, err := dpagent.NewModule(dpagent.Options{
+		ClusterID:      *clusterID,
+		NodeName:       *nodeName,
+		ProcRoot:       *procRoot,
+		SysfsRoot:      *sysfsRoot,
+		DevRoot:        *devRoot,
+		EtcRoot:        *etcRoot,
+		OSReleasePath:  *osReleasePath,
+		ArchOverride:   api.CPUArch(*archOverride),
+		ReportInterval: *reportInterval,
+		Sink:           sink,
+	})
+	if err != nil {
+		log.Fatalf("[maas-agent] failed to initialize agent module: %v", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	reportOnce := func() error {
-		hw, err := col.Collect()
-		if err != nil {
-			return err
-		}
-		log.Printf("[maas-agent] reporting hardware for node=%q arch=%s profiles=%v devices=%d",
-			hw.NodeName, hw.Arch, hw.ProfileKeys(), len(hw.Devices))
-		return rep.Report(ctx, hw)
-	}
-
-	if err := reportOnce(); err != nil {
-		if *once {
+	if *once {
+		if err := mod.ReportOnce(ctx); err != nil {
 			log.Fatalf("[maas-agent] initial hardware report failed: %v", err)
 		}
-		log.Printf("[maas-agent] initial hardware report failed (will retry): %v", err)
-	}
-	if *once {
 		return
 	}
 
-	ticker := time.NewTicker(*reportInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			log.Println("[maas-agent] shutting down")
-			return
-		case <-ticker.C:
-			if err := reportOnce(); err != nil {
-				log.Printf("[maas-agent] periodic hardware report failed: %v", err)
-			}
-		}
+	if err := mod.Start(ctx); err != nil {
+		log.Fatalf("[maas-agent] agent module error: %v", err)
 	}
 }
 

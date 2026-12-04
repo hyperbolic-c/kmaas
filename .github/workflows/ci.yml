@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feat/**", "fix/**"]
+    branches: ["main", "feat/**", "fix/**", "refactor/**"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test-and-build:
-    name: Go Lint, Race Tests & Cross-Build
+    name: Go Lint, Race Tests, SDK Boundary & Cross-Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,6 +43,71 @@ jobs:
       - name: Run go vet
         run: go vet -mod=readonly ./...
 
+      - name: Verify public SDK boundary (external Go module consumer compile check)
+        run: |
+          set -euo pipefail
+          # 1. Core contract & pure adapter packages must never depend on internal/...
+          for pkg in ./pkg/api/... ./pkg/apis/... ./pkg/deviceplugin ./pkg/deviceplugin/state ./pkg/deviceplugin/controller ./pkg/deviceplugin/adapter/memstore ./pkg/deviceplugin/adapter/sqlstore ./pkg/deviceplugin/adapter/docstore; do
+            if go list -f '{{join .Imports "\n"}}' "$pkg" | grep -q '^github.com/sangfor/maas/internal/'; then
+              echo "ERROR: public package $pkg imports internal/ package!"
+              go list -f '{{join .Imports "\n"}}' "$pkg" | grep '^github.com/sangfor/maas/internal/'
+              exit 1
+            fi
+          done
+
+          # 2. Compile an isolated external Go module importing all pluggable SDK packages
+          #    to prove host frameworks can embed pkg/deviceplugin/... with zero internal type leaks.
+          TMP_MOD="$(mktemp -d)"
+          trap 'rm -rf "$TMP_MOD"' EXIT
+          GO_VER="$(awk '/^go / {print $2}' go.mod)"
+          cat > "$TMP_MOD/go.mod" <<EOF
+          module example.com/host-framework-consumer
+
+          go ${GO_VER}
+
+          require github.com/sangfor/maas v0.0.0
+
+          replace github.com/sangfor/maas => ${GITHUB_WORKSPACE}
+          EOF
+          cat > "$TMP_MOD/main.go" <<'EOF'
+          package main
+
+          import (
+              "github.com/sangfor/maas/pkg/api"
+              "github.com/sangfor/maas/pkg/apis/maas/v1alpha1"
+              "github.com/sangfor/maas/pkg/deviceplugin"
+              "github.com/sangfor/maas/pkg/deviceplugin/adapter/docstore"
+              "github.com/sangfor/maas/pkg/deviceplugin/adapter/httpbridge"
+              "github.com/sangfor/maas/pkg/deviceplugin/adapter/memstore"
+              "github.com/sangfor/maas/pkg/deviceplugin/adapter/sqlstore"
+              dpagent "github.com/sangfor/maas/pkg/deviceplugin/agent"
+              dpcontroller "github.com/sangfor/maas/pkg/deviceplugin/controller"
+              dpmanager "github.com/sangfor/maas/pkg/deviceplugin/manager"
+              "github.com/sangfor/maas/pkg/deviceplugin/state"
+          )
+
+          func main() {
+              var (
+                  _ api.ClusterDesiredState
+                  _ v1alpha1.DeviceStackState
+                  _ deviceplugin.Module
+                  _ dpagent.DeviceProbe
+                  _ dpcontroller.Store
+                  _ dpmanager.Plugin
+                  _ dpmanager.ComponentInstaller
+                  _ dpmanager.ModeSwitchDriver
+                  _ *memstore.Store
+                  _ *sqlstore.Store
+                  _ *docstore.Store
+                  _ *httpbridge.HTTPPullClient
+                  _ = state.ShouldAcceptSwitchStatus
+              )
+          }
+          EOF
+          cp go.sum "$TMP_MOD/go.sum"
+          (cd "$TMP_MOD" && go mod tidy && go build ./...)
+          echo "External host-framework SDK consumer compile check passed."
+
       - name: Run unit & integration tests with -race and coverage
         run: |
           go test -mod=readonly -race -count=1 -coverprofile=coverage.out ./...
@@ -65,6 +130,86 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -mod=readonly -o "bin/maas-agent-linux-$arch" ./cmd/maas-agent
           done
           ls -lh bin/
+
+  postgres-validate:
+    name: PostgreSQL 16 DDL & SQL Query Validation
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: maas
+          POSTGRES_PASSWORD: maas_ci_password
+          POSTGRES_DB: maas_dp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply reference PostgreSQL schema twice (idempotency check) & validate queries
+        env:
+          PGPASSWORD: maas_ci_password
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          PSQL="psql -h 127.0.0.1 -U maas -d maas_dp_test -v ON_ERROR_STOP=1"
+          $PSQL -f deploy/sql/device_plugin_schema.sql
+          $PSQL -f deploy/sql/device_plugin_schema.sql
+
+          # Verify JSONB upserts, vendor/mode_config columns, extensions, and FOR UPDATE lock queries against real PG 16.
+          $PSQL <<'SQL'
+          INSERT INTO maas_dp_cluster_desired (cluster_id, revision, passthrough_spec, upgrade_spec, device_stack_spec, extensions)
+          VALUES (
+            'ci-cluster-1',
+            'rev-001',
+            '{"enabled":true}'::jsonb,
+            '{"image":"volcano:v1.12.0","strategy":"rolling"}'::jsonb,
+            '{"version":"v1","profiles":[]}'::jsonb,
+            '{"ascend-vnpu":{"template":"vir04"}}'::jsonb
+          )
+          ON CONFLICT (cluster_id) DO UPDATE SET
+            revision   = EXCLUDED.revision,
+            extensions = EXCLUDED.extensions,
+            updated_at = NOW();
+
+          INSERT INTO maas_dp_node_switch_desired
+            (cluster_id, node_name, task_id, vendor, target_mode, uninstall_strategy, cordon_during_switch, mode_config)
+          VALUES
+            ('ci-cluster-1', 'npu-1', 'task-1', 'ascend', 'vnpu', 'node-scoped', true, '{"template":"vir08"}'::jsonb)
+          ON CONFLICT (cluster_id, node_name) DO UPDATE SET
+            task_id     = EXCLUDED.task_id,
+            vendor      = EXCLUDED.vendor,
+            target_mode = EXCLUDED.target_mode,
+            mode_config = EXCLUDED.mode_config;
+
+          INSERT INTO maas_dp_cluster_observed
+            (cluster_id, observed_revision, bootstrap_status, bootstrap_instance, bootstrap_seq, extensions)
+          VALUES
+            ('ci-cluster-1', 'rev-001', '{"phase":"Ready"}'::jsonb, 'inst-1', 1, '{"ascend-vnpu/npu-1":{"phase":"Ready"}}'::jsonb)
+          ON CONFLICT (cluster_id) DO UPDATE SET
+            observed_revision = EXCLUDED.observed_revision,
+            extensions        = EXCLUDED.extensions;
+
+          INSERT INTO maas_dp_node_observed
+            (cluster_id, node_name, switch_task_id, switch_phase, switch_status, device_stack_status)
+          VALUES
+            ('ci-cluster-1', 'npu-1', 'task-1', 'Succeeded', '{"phase":"Succeeded"}'::jsonb, '{"phase":"Ready"}'::jsonb)
+          ON CONFLICT (cluster_id, node_name) DO UPDATE SET
+            switch_phase  = EXCLUDED.switch_phase,
+            switch_status = EXCLUDED.switch_status;
+
+          SELECT cluster_id, revision, extensions->>'ascend-vnpu' AS ext FROM maas_dp_cluster_desired;
+          SELECT cluster_id, node_name, vendor, target_mode, mode_config->>'template' AS tmpl FROM maas_dp_node_switch_desired;
+          SELECT cluster_id, node_name, switch_phase FROM maas_dp_node_observed;
+          SQL
 
   manifest-validate:
     name: Kubernetes Manifest Schema Validation
@@ -97,9 +242,9 @@ jobs:
           '
 
   kind-smoke:
-    name: Real Kubernetes (kind) RBAC & Smoke Test
+    name: Real Kubernetes (kind) RBAC, Bootstrap & Pull-Sync Smoke Test
     runs-on: ubuntu-latest
-    needs: [test-and-build, manifest-validate]
+    needs: [test-and-build, postgres-validate, manifest-validate]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -119,5 +264,5 @@ jobs:
           cluster_name: kmaas-smoke
           wait: 120s
 
-      - name: Run real-K8s RBAC & bootstrap smoke test
+      - name: Run real-K8s RBAC, bootstrap & pull-sync smoke test
         run: bash scripts/kind-smoke.sh

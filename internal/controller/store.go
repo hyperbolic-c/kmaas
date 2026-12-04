@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/deviceplugin/state"
 )
 
 // Store persists registered compute clusters, node GPU mode switch statuses,
@@ -79,22 +80,9 @@ func (m *MemoryStore) SaveStatus(status api.SwitchStatus) {
 	if m.statuses[status.ClusterID] == nil {
 		m.statuses[status.ClusterID] = make(map[string]api.SwitchStatus)
 	}
-	if prev, ok := m.statuses[status.ClusterID][status.NodeName]; ok {
-		if prev.TaskID != "" && status.TaskID != "" && prev.TaskID != status.TaskID {
-			// Reject stale callbacks from an older task whose timestamp predates the current task,
-			// or any callback from a different task while the current task is still active.
-			if !prev.Phase.IsTerminal() || (!status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Before(prev.UpdatedAt)) {
-				return
-			}
-		}
-		if prev.TaskID == status.TaskID {
-			if prev.Phase.IsTerminal() && !status.Phase.IsTerminal() {
-				return
-			}
-			if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Before(prev.UpdatedAt) {
-				return
-			}
-		}
+	prev, ok := m.statuses[status.ClusterID][status.NodeName]
+	if !state.ShouldAcceptSwitchStatus(prev, ok, status) {
+		return
 	}
 	m.statuses[status.ClusterID][status.NodeName] = status
 }
@@ -107,10 +95,9 @@ func (m *MemoryStore) SaveDispatchedStatus(status api.SwitchStatus) {
 	if m.statuses[status.ClusterID] == nil {
 		m.statuses[status.ClusterID] = make(map[string]api.SwitchStatus)
 	}
-	if prev, ok := m.statuses[status.ClusterID][status.NodeName]; ok {
-		if prev.TaskID == status.TaskID && prev.Phase != api.PhasePending && status.Phase == api.PhasePending {
-			return
-		}
+	prev, ok := m.statuses[status.ClusterID][status.NodeName]
+	if !state.ShouldAcceptDispatchedSwitchStatus(prev, ok, status) {
+		return
 	}
 	m.statuses[status.ClusterID][status.NodeName] = status
 }
@@ -143,10 +130,9 @@ func (m *MemoryStore) ListStatuses(clusterID string) []api.SwitchStatus {
 func (m *MemoryStore) SavePluginUpgradeStatus(status api.PluginUpgradeStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if prev, ok := m.pluginUpgrades[status.ClusterID]; ok {
-		if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Before(prev.UpdatedAt) {
-			return
-		}
+	prev, ok := m.pluginUpgrades[status.ClusterID]
+	if !state.ShouldAcceptUpgradeStatus(prev, ok, status) {
+		return
 	}
 	m.pluginUpgrades[status.ClusterID] = status
 }
@@ -163,39 +149,9 @@ func (m *MemoryStore) GetPluginUpgradeStatus(clusterID string) (api.PluginUpgrad
 func (m *MemoryStore) SavePassthroughBootstrapStatus(status api.PassthroughBootstrapStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if prev, ok := m.passthroughBootstrap[status.ClusterID]; ok {
-		// 1. Same manager instance: enforce strict monotonic sequence ordering independent of wall clock.
-		if prev.InstanceID != "" && status.InstanceID != "" && prev.InstanceID == status.InstanceID {
-			if status.Sequence <= prev.Sequence {
-				return
-			}
-		} else {
-			// 2. Different or legacy instance: never let a missing-timestamp callback overwrite a timestamped record.
-			if status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() {
-				return
-			}
-			// 3. Reject strictly older timestamps.
-			if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Before(prev.UpdatedAt) {
-				return
-			}
-			// 4. On equal timestamps, never regress a settled phase back to a non-settled phase,
-			// and do not overwrite when sequence is not strictly newer.
-			if !status.UpdatedAt.IsZero() && !prev.UpdatedAt.IsZero() && status.UpdatedAt.Equal(prev.UpdatedAt) {
-				if prev.Phase.IsSettled() && !status.Phase.IsSettled() {
-					return
-				}
-				if status.Sequence <= prev.Sequence {
-					return
-				}
-			}
-			// 5. Reject stale non-settled callback from a different instance if an already-settled
-			// record is newer or if the incoming sequence is lower without a newer timestamp.
-			if prev.Phase.IsSettled() && !status.Phase.IsSettled() &&
-				prev.InstanceID != "" && status.InstanceID != "" && prev.InstanceID != status.InstanceID &&
-				!prev.UpdatedAt.IsZero() && (status.UpdatedAt.IsZero() || !status.UpdatedAt.After(prev.UpdatedAt)) {
-				return
-			}
-		}
+	prev, ok := m.passthroughBootstrap[status.ClusterID]
+	if !state.ShouldAcceptBootstrapStatus(prev, ok, status) {
+		return
 	}
 	if status.UpdatedAt.IsZero() {
 		status.UpdatedAt = time.Now().UTC()

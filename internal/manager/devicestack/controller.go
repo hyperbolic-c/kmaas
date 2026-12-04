@@ -3,7 +3,6 @@ package devicestack
 import (
 	"context"
 	"errors"
-	"log"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/sangfor/maas/pkg/api"
 	"github.com/sangfor/maas/pkg/apis/maas/v1alpha1"
+	"github.com/sangfor/maas/pkg/deviceplugin"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +20,9 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
+// StateChangeCallback is invoked after a node's DeviceStackState is successfully reconciled.
+type StateChangeCallback func(ctx context.Context, status api.NodeDeviceStackStatus)
+
 // Controller manages the maas-device-stack-config ConfigMap watch, hydrates existing
 // DeviceStackState CRDs on startup, and drives per-node reconciliation on a workqueue.
 type Controller struct {
@@ -27,6 +30,9 @@ type Controller struct {
 	reconciler      *Reconciler
 	configNamespace string
 	configMapName   string
+	informerFactory informers.SharedInformerFactory
+	onStateChange   StateChangeCallback
+	logger          deviceplugin.Logger
 
 	queue   workqueue.TypedRateLimitingInterface[string]
 	runDone chan struct{}
@@ -44,6 +50,7 @@ func NewController(kube kubernetes.Interface, reconciler *Reconciler) *Controlle
 		reconciler:      reconciler,
 		configNamespace: reconciler.cfg.ConfigNamespace,
 		configMapName:   reconciler.cfg.ConfigMapName,
+		logger:          deviceplugin.NewStdLogger("[maas-manager]"),
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 		),
@@ -51,6 +58,36 @@ func NewController(kube kubernetes.Interface, reconciler *Reconciler) *Controlle
 		reports: make(map[string]api.NodeHardwareReport),
 		states:  make(map[string]*v1alpha1.DeviceStackState),
 	}
+}
+
+// SetLogger configures a custom logger for controller output.
+func (c *Controller) SetLogger(l deviceplugin.Logger) {
+	if l != nil {
+		c.logger = l
+	}
+}
+
+// SetInformerFactory injects a shared SharedInformerFactory scoped to configNamespace.
+func (c *Controller) SetInformerFactory(factory informers.SharedInformerFactory) {
+	c.informerFactory = factory
+}
+
+// SetOnStateChange registers a callback triggered whenever a node's device stack state is reconciled.
+func (c *Controller) SetOnStateChange(fn StateChangeCallback) {
+	c.onStateChange = fn
+}
+
+// SyncConfig validates and writes an externally pulled DeviceStackConfig (e.g., from PG)
+// into the cluster ConfigMap and triggers reconciliation across all known nodes when changed.
+func (c *Controller) SyncConfig(ctx context.Context, cfg DeviceStackConfig) error {
+	changed, err := c.reconciler.SyncConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if changed {
+		c.requeueAllNodes()
+	}
+	return nil
 }
 
 // Ready reports whether initial ConfigMap sync and Informer cache sync have completed (M9).
@@ -121,17 +158,20 @@ func (c *Controller) Run(ctx context.Context) {
 	defer close(c.runDone)
 
 	if _, err := c.reconciler.EnsureConfigMap(ctx); err != nil {
-		log.Printf("[maas-manager] warning: failed to ensure %s/%s configmap on startup: %v",
+		c.logger.Warnf("failed to ensure %s/%s configmap on startup: %v",
 			c.configNamespace, c.configMapName, err)
 	}
 
 	c.hydrateFromExistingStates(ctx)
 
-	factory := informers.NewSharedInformerFactoryWithOptions(
-		c.kube,
-		60*time.Second,
-		informers.WithNamespace(c.configNamespace),
-	)
+	factory := c.informerFactory
+	if factory == nil {
+		factory = informers.NewSharedInformerFactoryWithOptions(
+			c.kube,
+			60*time.Second,
+			informers.WithNamespace(c.configNamespace),
+		)
+	}
 	cmInformer := factory.Core().V1().ConfigMaps().Informer()
 	_, _ = cmInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
@@ -173,7 +213,7 @@ func (c *Controller) hydrateFromExistingStates(ctx context.Context) {
 	}
 	states, err := c.reconciler.state.List(ctx)
 	if err != nil {
-		log.Printf("[maas-manager] warning: failed to hydrate DeviceStackState CRDs on startup: %v", err)
+		c.logger.Warnf("failed to hydrate DeviceStackState CRDs on startup: %v", err)
 		return
 	}
 	for i := range states {
@@ -248,7 +288,7 @@ func (c *Controller) processNextItem(ctx context.Context) bool {
 			c.queue.Forget(nodeName)
 			return true
 		}
-		log.Printf("[maas-manager] device-stack reconcile error for node %q: %v", nodeName, err)
+		c.logger.Warnf("device-stack reconcile error for node %q: %v", nodeName, err)
 		c.queue.AddRateLimited(nodeName)
 		return true
 	}
@@ -258,6 +298,9 @@ func (c *Controller) processNextItem(ctx context.Context) bool {
 		c.mu.Lock()
 		c.states[nodeName] = res.State
 		c.mu.Unlock()
+		if c.onStateChange != nil {
+			c.onStateChange(ctx, res.State.ToNodeDeviceStackStatus())
+		}
 	}
 
 	if res.RequeueAfter > 0 {

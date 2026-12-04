@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/deviceplugin"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -31,6 +31,7 @@ type StatusCallback func(ctx context.Context, status api.PassthroughBootstrapSta
 type Runner struct {
 	bootstrapper *Bootstrapper
 	onStatus     StatusCallback
+	logger       deviceplugin.Logger
 	instanceID   string
 
 	CallbackRetryBase    time.Duration
@@ -55,6 +56,7 @@ func NewRunner(bootstrapper *Bootstrapper, onStatus StatusCallback) *Runner {
 	return &Runner{
 		bootstrapper:         bootstrapper,
 		onStatus:             onStatus,
+		logger:               deviceplugin.NewStdLogger("[maas-manager]"),
 		instanceID:           newInstanceID(),
 		CallbackRetryBase:    defaultCallbackRetryBase,
 		CallbackRetryMax:     defaultCallbackRetryMax,
@@ -66,6 +68,24 @@ func NewRunner(bootstrapper *Bootstrapper, onStatus StatusCallback) *Runner {
 		notifyDone: make(chan struct{}),
 		runDone:    make(chan struct{}),
 	}
+}
+
+// SetLogger configures a custom logger for bootstrap runner output.
+func (r *Runner) SetLogger(l deviceplugin.Logger) {
+	if l != nil {
+		r.logger = l
+	}
+}
+
+// ApplySpec updates passthrough bootstrap settings dynamically (e.g., from PG pull-sync)
+// and triggers an immediate reconciliation pass.
+func (r *Runner) ApplySpec(spec api.PassthroughBootstrapSpec) error {
+	if err := spec.Validate(); err != nil {
+		return err
+	}
+	r.bootstrapper.ApplySpec(spec)
+	r.queue.Add(bootstrapQueueKey)
+	return nil
 }
 
 // GetStatus returns the latest recorded PassthroughBootstrapStatus.
@@ -111,7 +131,7 @@ func (r *Runner) processNextItem(ctx context.Context) bool {
 		r.recordAndNotify(res.Status)
 	}
 	if err != nil {
-		log.Printf("[maas-manager] passthrough bootstrap error: %v", err)
+		r.logger.Warnf("passthrough bootstrap error: %v", err)
 		r.queue.AddRateLimited(key)
 		return true
 	}
@@ -196,7 +216,7 @@ func (r *Runner) runNotifier(ctx context.Context) {
 		err := r.onStatus(cbCtx, snap)
 		cancel()
 		if err != nil {
-			log.Printf("[maas-manager] passthrough bootstrap callback failed (seq=%d phase=%s): %v", snap.Sequence, snap.Phase, err)
+			r.logger.Warnf("passthrough bootstrap callback failed (seq=%d phase=%s): %v", snap.Sequence, snap.Phase, err)
 			return false
 		}
 		r.markDelivered(snap.Sequence)

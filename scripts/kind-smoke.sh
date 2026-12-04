@@ -259,4 +259,79 @@ echo "Non-NVIDIA switch status: ${SW_STATUS}"
 echo "${SW_STATUS}" | grep -q '"phase":"Terminated"'
 echo "${SW_STATUS}" | grep -q '"reason":"NonNvidiaGPU"'
 
-echo "All kind smoke checks passed!"
+echo "[8/8] Verifying pull-sync mode (maas-controller --mode=pull <-> maas-manager --sync-mode=http-pull) on real kind cluster..."
+kill "${MGR_PID}" 2>/dev/null || true
+wait "${MGR_PID}" 2>/dev/null || true
+MGR_PID=""
+kill "${CTRL_PID}" 2>/dev/null || true
+wait "${CTRL_PID}" 2>/dev/null || true
+CTRL_PID=""
+
+./bin/maas-controller \
+  --mode=pull \
+  --listen-addr=127.0.0.1:18082 \
+  --auth-token=smoke-pull-token >"${CTRL_LOG}" 2>&1 &
+CTRL_PID=$!
+
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+./bin/maas-manager \
+  --kubeconfig="${SA_KUBECONFIG}" \
+  --listen-addr=127.0.0.1:18083 \
+  --cluster-id=kind-pull-smoke \
+  --controller-url=http://127.0.0.1:18082 \
+  --sync-mode=http-pull \
+  --sync-interval=1s \
+  --auth-token=smoke-pull-token \
+  --agent-auth-token=smoke-agent-token \
+  --requeue-interval=1s >"${MGR_LOG}" 2>&1 &
+MGR_PID=$!
+
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:18083/readyz >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+# Write custom extension plugin config & node switch task into pull-mode controller.
+curl -fsS -X PUT "http://127.0.0.1:18082/api/v1/clusters/kind-pull-smoke/plugins/custom-vnpu/config" \
+  -H "Authorization: Bearer smoke-pull-token" \
+  -H "Content-Type: application/json" \
+  -d '{"template":"vir04"}' >/dev/null
+
+curl -fsS -X POST "http://127.0.0.1:18082/api/v1/clusters/kind-pull-smoke/nodes/${NODE_NAME}/gpu-mode" \
+  -H "Authorization: Bearer smoke-pull-token" \
+  -H "Content-Type: application/json" \
+  -d '{"taskId":"pull-smoke-task-1","targetMode":"vgpu"}' >/dev/null
+
+PULL_SW_STATUS=""
+for _ in $(seq 1 30); do
+  PULL_SW_STATUS="$(curl -fsS -H "Authorization: Bearer smoke-pull-token" \
+    "http://127.0.0.1:18082/api/v1/clusters/kind-pull-smoke/nodes/${NODE_NAME}/gpu-mode" 2>/dev/null || true)"
+  if echo "${PULL_SW_STATUS}" | grep -q '"reason":"NonNvidiaGPU"'; then
+    break
+  fi
+  sleep 0.5
+done
+echo "Pull-sync switch status: ${PULL_SW_STATUS}"
+echo "${PULL_SW_STATUS}" | grep -q '"taskId":"pull-smoke-task-1"'
+echo "${PULL_SW_STATUS}" | grep -q '"phase":"Terminated"'
+echo "${PULL_SW_STATUS}" | grep -q '"reason":"NonNvidiaGPU"'
+
+# Verify desired-state pull endpoint supports revision 304 short-circuit.
+DESIRED_REV="$(curl -fsS -H "Authorization: Bearer smoke-pull-token" \
+  "http://127.0.0.1:18082/api/v1/clusters/kind-pull-smoke/desired-state" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+NOT_MOD_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer smoke-pull-token" \
+  "http://127.0.0.1:18082/api/v1/clusters/kind-pull-smoke/desired-state?lastRevision=${DESIRED_REV}")"
+if [[ "${NOT_MOD_CODE}" != "304" ]]; then
+  echo "Expected HTTP 304 for unchanged desired-state revision ${DESIRED_REV}, got ${NOT_MOD_CODE}"
+  exit 1
+fi
+
+echo "All kind smoke checks (http-push + pull-sync) passed!"

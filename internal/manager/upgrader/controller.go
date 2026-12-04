@@ -2,13 +2,14 @@ package upgrader
 
 import (
 	"context"
-	"log"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sangfor/maas/internal/manager/manifests"
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/deviceplugin"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/informers"
@@ -25,15 +26,18 @@ type StatusCallback func(ctx context.Context, status api.PluginUpgradeStatus)
 // Controller watches volcano-device-plugin resources via client-go Informers and
 // reconciles drift or new plugin versions automatically without disrupting vLLM pods.
 type Controller struct {
-	client    kubernetes.Interface
-	upgrader  *Upgrader
-	namespace string
-	onStatus  StatusCallback
+	client          kubernetes.Interface
+	upgrader        *Upgrader
+	namespace       string
+	onStatus        StatusCallback
+	logger          deviceplugin.Logger
+	informerFactory informers.SharedInformerFactory
 
 	queue      workqueue.TypedRateLimitingInterface[string]
 	notifyCh   chan api.PluginUpgradeStatus
 	notifyDone chan struct{}
 	runDone    chan struct{}
+	ready      atomic.Bool
 
 	mu        sync.RWMutex
 	spec      api.PluginUpgradeSpec
@@ -57,6 +61,7 @@ func NewController(
 		upgrader:  upgrader,
 		namespace: namespace,
 		onStatus:  onStatus,
+		logger:    deviceplugin.NewStdLogger("[maas-manager]"),
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 		),
@@ -65,6 +70,30 @@ func NewController(
 		runDone:    make(chan struct{}),
 		spec:       initialSpec,
 	}
+}
+
+// SetLogger configures a custom logger for the upgrader controller.
+func (c *Controller) SetLogger(l deviceplugin.Logger) {
+	if l != nil {
+		c.logger = l
+	}
+}
+
+// SetInformerFactory injects a shared SharedInformerFactory scoped to c.namespace.
+func (c *Controller) SetInformerFactory(factory informers.SharedInformerFactory) {
+	c.informerFactory = factory
+}
+
+// Ready reports whether initial Informer caches have synced.
+func (c *Controller) Ready() bool {
+	return c.ready.Load()
+}
+
+// GetSpec returns the currently desired PluginUpgradeSpec.
+func (c *Controller) GetSpec() api.PluginUpgradeSpec {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.spec
 }
 
 // ApplySpec updates the desired plugin version/strategy and schedules immediate reconciliation.
@@ -103,11 +132,14 @@ func (c *Controller) Run(ctx context.Context) {
 		}
 	}()
 
-	factory := informers.NewSharedInformerFactoryWithOptions(
-		c.client,
-		30*time.Second,
-		informers.WithNamespace(c.namespace),
-	)
+	factory := c.informerFactory
+	if factory == nil {
+		factory = informers.NewSharedInformerFactoryWithOptions(
+			c.client,
+			30*time.Second,
+			informers.WithNamespace(c.namespace),
+		)
+	}
 
 	dsInformer := factory.Apps().V1().DaemonSets().Informer()
 	_, _ = dsInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -133,7 +165,9 @@ func (c *Controller) Run(ctx context.Context) {
 	})
 
 	factory.Start(ctx.Done())
-	cache.WaitForCacheSync(ctx.Done(), dsInformer.HasSynced, cmInformer.HasSynced)
+	if cache.WaitForCacheSync(ctx.Done(), dsInformer.HasSynced, cmInformer.HasSynced) {
+		c.ready.Store(true)
+	}
 
 	// Trigger startup reconciliation immediately so upgrading maas-manager rolls out any new plugin version.
 	c.queue.Add(upgradeQueueKey)
@@ -173,7 +207,7 @@ func (c *Controller) processNextItem(ctx context.Context) bool {
 
 	res, err := c.upgrader.Reconcile(ctx, spec)
 	if err != nil {
-		log.Printf("[maas-manager] plugin upgrade reconcile error: %v", err)
+		c.logger.Warnf("plugin upgrade reconcile error: %v", err)
 		c.queue.AddRateLimited(key)
 		return true
 	}
@@ -210,7 +244,7 @@ func (c *Controller) recordAndNotify(st api.PluginUpgradeStatus) {
 		select {
 		case c.notifyCh <- st:
 		default:
-			log.Printf("[maas-manager] plugin upgrade callback queue full; dropping update (%s)", st.Phase)
+			c.logger.Warnf("plugin upgrade callback queue full; dropping update (%s)", st.Phase)
 		}
 	}
 }
