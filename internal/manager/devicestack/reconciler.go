@@ -33,6 +33,19 @@ var ErrNodeDeleted = errors.New("node no longer exists")
 
 var zeroQuantity = resource.MustParse("0")
 
+// ComponentInstaller allows custom per-template reconciliation/installation logic
+// (e.g., multi-resource stacks, CRDs, or vendor-specific installers) to be plugged into
+// devicestack.Reconciler without modifying core reconciliation code.
+type ComponentInstaller interface {
+	Reconcile(
+		ctx context.Context,
+		node *corev1.Node,
+		profileName string,
+		comp ComponentSpec,
+		now metav1.Time,
+	) (v1alpha1.ComponentState, bool, error)
+}
+
 // Config configures the multi-architecture DeviceStack reconciler.
 type Config struct {
 	ClusterID                     string
@@ -46,6 +59,7 @@ type Config struct {
 	PassthroughNodeSelector       map[string]string
 	PassthroughFailOnInitError    bool
 	PassthroughMu                 *sync.Mutex
+	ComponentInstallers           map[string]ComponentInstaller
 	RequeueInterval               time.Duration
 	Clock                         func() time.Time
 }
@@ -492,6 +506,11 @@ func (r *Reconciler) reconcileComponent(
 	comp ComponentSpec,
 	nowTime metav1.Time,
 ) (v1alpha1.ComponentState, bool, error) {
+	if tmpl := strings.TrimSpace(comp.Template); tmpl != "" && len(r.cfg.ComponentInstallers) > 0 {
+		if installer, ok := r.cfg.ComponentInstallers[tmpl]; ok && installer != nil {
+			return installer.Reconcile(ctx, node, profileName, comp, nowTime)
+		}
+	}
 	if comp.Template == TemplateNvidiaPassthrough {
 		return r.reconcileNvidiaPassthroughComponent(ctx, node, profileName, comp, nowTime)
 	}

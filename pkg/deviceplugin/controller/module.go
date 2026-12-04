@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,12 +16,16 @@ import (
 	"github.com/sangfor/maas/pkg/deviceplugin"
 )
 
+// PluginConfigValidator validates a custom plugin's desired JSON spec before persisting it.
+type PluginConfigValidator func(raw json.RawMessage) error
+
 // Options configures the pluggable management-cluster controller module.
 type Options struct {
 	DesiredStore           DesiredStateStore
 	ObservedStore          ObservedStateStore
-	PushNotifier           PushNotifier // Optional: nil in pure PG pull-sync deployments
-	AllowedPluginNamespace string       // Optional: defaults to "kube-system"
+	PushNotifier           PushNotifier                     // Optional: nil in pure PG pull-sync deployments
+	AllowedPluginNamespace string                           // Optional: defaults to "kube-system"
+	PluginValidators       map[string]PluginConfigValidator // Optional per-plugin desired-config validators
 	Logger                 deviceplugin.Logger
 	Clock                  func() time.Time
 }
@@ -35,6 +41,9 @@ type Module struct {
 	logger    deviceplugin.Logger
 	clock     func() time.Time
 	ready     atomic.Bool
+
+	valMu      sync.RWMutex
+	validators map[string]PluginConfigValidator
 }
 
 // NewModule validates opts and constructs a pluggable controller Module.
@@ -53,16 +62,34 @@ func NewModule(opts Options) (*Module, error) {
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+	vals := make(map[string]PluginConfigValidator, len(opts.PluginValidators))
+	for k, v := range opts.PluginValidators {
+		if strings.TrimSpace(k) != "" && v != nil {
+			vals[strings.TrimSpace(k)] = v
+		}
+	}
 	m := &Module{
-		desired:   opts.DesiredStore,
-		observed:  opts.ObservedStore,
-		notifier:  opts.PushNotifier,
-		allowedNS: allowedNS,
-		logger:    deviceplugin.EnsureLogger(opts.Logger, "[device-plugin-controller]"),
-		clock:     clock,
+		desired:    opts.DesiredStore,
+		observed:   opts.ObservedStore,
+		notifier:   opts.PushNotifier,
+		allowedNS:  allowedNS,
+		logger:     deviceplugin.EnsureLogger(opts.Logger, "[device-plugin-controller]"),
+		clock:      clock,
+		validators: vals,
 	}
 	m.ready.Store(true)
 	return m, nil
+}
+
+// RegisterPluginValidator registers a validation function for custom extension plugin configs.
+func (m *Module) RegisterPluginValidator(pluginName string, fn PluginConfigValidator) {
+	name := strings.TrimSpace(pluginName)
+	if name == "" || fn == nil {
+		return
+	}
+	m.valMu.Lock()
+	m.validators[name] = fn
+	m.valMu.Unlock()
 }
 
 // Name returns the stable module identifier.
@@ -389,6 +416,86 @@ func (m *Module) GetNodeDeviceStack(ctx context.Context, clusterID, nodeName str
 // ListNodeDeviceStacks returns all observed node device stack statuses for clusterID.
 func (m *Module) ListNodeDeviceStacks(ctx context.Context, clusterID string) ([]api.NodeDeviceStackStatus, error) {
 	return m.observed.ListNodeDeviceStacks(ctx, clusterID)
+}
+
+// SetPluginConfig validates (via registered PluginConfigValidator if any) and persists a
+// custom extension plugin's desired configuration into ClusterDesiredState.Extensions[pluginName].
+// spec may be a json.RawMessage, []byte of JSON, or any JSON-marshalable Go struct.
+func (m *Module) SetPluginConfig(ctx context.Context, clusterID, pluginName string, spec any) (string, error) {
+	if strings.TrimSpace(clusterID) == "" {
+		return "", errors.New("clusterId is required")
+	}
+	name := strings.TrimSpace(pluginName)
+	if name == "" {
+		return "", errors.New("pluginName is required")
+	}
+
+	var raw json.RawMessage
+	switch v := spec.(type) {
+	case json.RawMessage:
+		raw = append(json.RawMessage(nil), v...)
+	case []byte:
+		raw = append(json.RawMessage(nil), v...)
+	default:
+		b, err := json.Marshal(spec)
+		if err != nil {
+			return "", fmt.Errorf("marshal plugin %q config: %w", name, err)
+		}
+		raw = b
+	}
+	if len(raw) == 0 || !json.Valid(raw) {
+		return "", fmt.Errorf("plugin %q config must be valid JSON", name)
+	}
+
+	m.valMu.RLock()
+	validator := m.validators[name]
+	m.valMu.RUnlock()
+	if validator != nil {
+		if err := validator(raw); err != nil {
+			return "", fmt.Errorf("validate plugin %q config: %w", name, err)
+		}
+	}
+
+	return m.desired.UpsertClusterConfig(ctx, clusterID, ClusterConfigPatch{
+		Extensions: map[string]json.RawMessage{name: raw},
+	})
+}
+
+// RecordPluginStatus validates and records a generic observed status emitted by a custom Manager Plugin.
+func (m *Module) RecordPluginStatus(ctx context.Context, record api.PluginStatusRecord) error {
+	if strings.TrimSpace(record.ClusterID) == "" {
+		return errors.New("clusterId is required in plugin status")
+	}
+	if strings.TrimSpace(record.PluginName) == "" {
+		return errors.New("pluginName is required in plugin status")
+	}
+	if len(record.Payload) > 0 && !json.Valid(record.Payload) {
+		return fmt.Errorf("plugin %q status payload is not valid JSON", record.PluginName)
+	}
+	if record.UpdatedAt.IsZero() {
+		record.UpdatedAt = m.clock()
+	}
+	return m.observed.SaveClusterObserved(ctx, api.ClusterObservedStatus{
+		ClusterID: record.ClusterID,
+		Extensions: map[string]json.RawMessage{
+			record.StorageKey(): append(json.RawMessage(nil), record.Payload...),
+		},
+		UpdatedAt: record.UpdatedAt,
+	})
+}
+
+// GetPluginStatus retrieves the latest observed JSON payload recorded for (pluginName, entityKey).
+func (m *Module) GetPluginStatus(ctx context.Context, clusterID, pluginName, entityKey string) (json.RawMessage, error) {
+	obs, err := m.observed.GetClusterObserved(ctx, clusterID)
+	if err != nil || obs == nil || len(obs.Extensions) == 0 {
+		return nil, err
+	}
+	key := (api.PluginStatusRecord{PluginName: pluginName, EntityKey: entityKey}).StorageKey()
+	raw, ok := obs.Extensions[key]
+	if !ok {
+		return nil, nil
+	}
+	return append(json.RawMessage(nil), raw...), nil
 }
 
 func newTaskUUID() string {

@@ -232,7 +232,7 @@ func (cfg DeviceStackConfig) Validate(allowedPluginNamespace ...string) error {
 			}
 			seenResources[resKey] = name
 
-			if strings.TrimSpace(c.Image) == "" && c.Template != TemplateNvidiaPassthrough {
+			if strings.TrimSpace(c.Image) == "" && strings.TrimSpace(c.Template) == "" {
 				return fmt.Errorf("profile %q component %q image is required", name, cname)
 			}
 

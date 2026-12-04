@@ -91,6 +91,9 @@ type Options struct {
 	DesiredSource DesiredStateSource
 	// ObservedSink receives coalesced status updates from all enabled features.
 	ObservedSink ObservedStateSink
+	// PluginStatusSink optionally handles status updates emitted by custom Plugins.
+	// If nil and ObservedSink implements PluginStatusSink, it is auto-wired.
+	PluginStatusSink PluginStatusSink
 	// StateHydrator optionally hydrates persisted node switch statuses on startup.
 	// If nil and ObservedSink or DesiredSource implements StateHydrator, it is auto-wired.
 	StateHydrator StateHydrator
@@ -104,6 +107,14 @@ type Options struct {
 	Features            FeatureToggles
 	DeviceStackSyncMode ConfigSyncMode
 	Defaults            LocalDefaults
+
+	// Plugins registers additional custom device-plugin reconciliation mechanisms whose
+	// lifecycle, config delivery (ClusterDesiredState.Extensions[p.Name()]), health reporting,
+	// and coalesced status emission are managed automatically by ManagerModule.
+	Plugins []Plugin
+	// ComponentInstallers optionally registers custom DeviceStack component installers keyed by
+	// ComponentSpec.Template name (e.g. "ascend-mindx", "custom-helm").
+	ComponentInstallers map[string]ComponentInstaller
 
 	Logger           deviceplugin.Logger
 	GPUDetector      GPUDetector
@@ -166,11 +177,16 @@ func (o *Options) applyDefaults() error {
 	if o.Defaults.SwitchTimeout <= 0 {
 		o.Defaults.SwitchTimeout = 10 * time.Minute
 	}
-	if !o.Features.AnyEnabled() {
+	if !o.Features.AnyEnabled() && len(o.Plugins) == 0 {
 		o.Features = AllFeatures()
 	}
 	if o.ObservedSink == nil {
 		o.ObservedSink = NopObservedStateSink{}
+	}
+	if o.PluginStatusSink == nil {
+		if ps, ok := o.ObservedSink.(PluginStatusSink); ok {
+			o.PluginStatusSink = ps
+		}
 	}
 	if o.StateHydrator == nil {
 		if h, ok := o.ObservedSink.(StateHydrator); ok {

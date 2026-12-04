@@ -33,6 +33,9 @@ type Options struct {
 
 	// Collector optionally overrides the default Linux sysfs/procfs/devfs collector.
 	Collector HardwareCollector
+	// ExtraProbes optionally registers additional accelerator discovery/enrichment probes
+	// executed after the base Collector on every Collect(ctx) call.
+	ExtraProbes []DeviceProbe
 	// Sink is optional: omit when the host maas-agent calls Collect(ctx) directly in its own loop.
 	Sink   HardwareReportSink
 	Logger deviceplugin.Logger
@@ -89,6 +92,19 @@ func NewModule(opts Options) (*Module, error) {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
 
+	if opts.ProcRoot == "" {
+		opts.ProcRoot = "/proc"
+	}
+	if opts.SysfsRoot == "" {
+		opts.SysfsRoot = "/sys"
+	}
+	if opts.DevRoot == "" {
+		opts.DevRoot = "/dev"
+	}
+	if opts.EtcRoot == "" {
+		opts.EtcRoot = "/etc"
+	}
+
 	col := opts.Collector
 	if col == nil {
 		col = linuxCollectorAdapter{
@@ -126,18 +142,80 @@ func (m *Module) Name() string {
 // Host maas-agent implementations with an existing reporting channel can call Collect directly.
 func (m *Module) Collect(ctx context.Context) (api.NodeHardwareReport, error) {
 	report, err := m.collector.Collect(ctx)
-	m.mu.Lock()
-	m.lastAttemptAt = m.clock()
 	if err != nil {
+		m.mu.Lock()
+		m.lastAttemptAt = m.clock()
 		m.lastError = err.Error()
 		m.mu.Unlock()
 		return api.NodeHardwareReport{}, err
 	}
+
+	if len(m.opts.ExtraProbes) > 0 {
+		env := HostEnv{
+			ProcRoot:  m.opts.ProcRoot,
+			SysfsRoot: m.opts.SysfsRoot,
+			DevRoot:   m.opts.DevRoot,
+			EtcRoot:   m.opts.EtcRoot,
+			Arch:      report.Arch,
+		}
+		for _, probe := range m.opts.ExtraProbes {
+			if probe == nil {
+				continue
+			}
+			extra, pErr := probe.Probe(ctx, env)
+			if pErr != nil {
+				m.logger.Warnf("extra hardware probe %q failed (continuing): %v", probe.Name(), pErr)
+				continue
+			}
+			report.Devices = mergeProbedDevices(report.Devices, extra)
+		}
+		if err := report.Validate(); err != nil {
+			m.mu.Lock()
+			m.lastAttemptAt = m.clock()
+			m.lastError = err.Error()
+			m.mu.Unlock()
+			return api.NodeHardwareReport{}, err
+		}
+	}
+
+	m.mu.Lock()
+	m.lastAttemptAt = m.clock()
 	cp := report
 	m.lastReport = &cp
 	m.lastError = ""
 	m.mu.Unlock()
 	return report, nil
+}
+
+func mergeProbedDevices(base, extra []api.AcceleratorDevice) []api.AcceleratorDevice {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]api.AcceleratorDevice(nil), base...)
+	for _, e := range extra {
+		matched := false
+		for i := range out {
+			if out[i].Vendor == e.Vendor &&
+				(e.PCIAddress != "" && out[i].PCIAddress == e.PCIAddress ||
+					e.PCIDeviceID != "" && out[i].PCIDeviceID == e.PCIDeviceID) {
+				if e.Model != "" {
+					out[i].Model = e.Model
+				}
+				if e.DriverVersion != "" {
+					out[i].DriverVersion = e.DriverVersion
+				}
+				if e.Count > out[i].Count {
+					out[i].Count = e.Count
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // ReportOnce collects the current host hardware snapshot and delivers it via the configured Sink.

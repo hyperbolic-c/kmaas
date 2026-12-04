@@ -2,9 +2,12 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +25,20 @@ import (
 // ErrFeatureDisabled indicates that an operation targets a sub-feature disabled in Options.Features.
 var ErrFeatureDisabled = errors.New("device-plugin feature is disabled")
 
+var reservedPluginNames = map[string]struct{}{
+	"deviceStack":          {},
+	"passthroughBootstrap": {},
+	"gpuModeSwitch":        {},
+	"pluginUpgrade":        {},
+	"pullSync":             {},
+	"statusReporter":       {},
+}
+
 // Module is the unified, pluggable compute-cluster manager module that coordinates:
-//   - Heterogeneous multi-arch device stack reconciliation & DeviceStackState CRD
-//   - Default NVIDIA passthrough device plugin bootstrap
-//   - Safe NVIDIA passthrough -> Volcano vGPU node switching
-//   - Zero-downtime Volcano vGPU plugin upgrades
+//   - Built-in features: heterogeneous DeviceStack, NVIDIA Passthrough Bootstrap,
+//     NVIDIA -> Volcano vGPU Switch, Zero-downtime Volcano Plugin Upgrade
+//   - Custom registered Plugins (via Options.Plugins) with shared runtime, lifecycle,
+//     extension config routing, hardware report fan-out, and coalesced status emission
 //   - Cross-cluster periodic DesiredState pull-sync and coalesced ObservedState reporting
 type Module struct {
 	opts          Options
@@ -39,17 +51,23 @@ type Module struct {
 	upgradeCtrl     *upgrader.Controller
 	bootstrapRunner *bootstrap.Runner
 	deviceStackCtrl *devicestack.Controller
+	plugins         []Plugin
+	pluginsByName   map[string]Plugin
 
 	started atomic.Bool
 	runDone chan struct{}
 
-	applyMu              sync.Mutex
-	lastBootstrapSpec    *api.PassthroughBootstrapSpec
-	lastUpgradeSpec      *api.PluginUpgradeSpec
-	lastDeviceStackHash  string
+	hydrateMu sync.Mutex
+	hydrated  bool
+
+	applyMu             sync.Mutex
+	lastBootstrapSpec   *api.PassthroughBootstrapSpec
+	lastUpgradeSpec     *api.PluginUpgradeSpec
+	lastDeviceStackHash string
+	lastPluginCfgHashes map[string]string
 }
 
-// NewModule validates opts and wires all enabled sub-features into a single pluggable Module.
+// NewModule validates opts and wires all enabled sub-features and registered custom Plugins.
 func NewModule(opts Options) (*Module, error) {
 	if err := opts.applyDefaults(); err != nil {
 		return nil, err
@@ -71,18 +89,23 @@ func NewModule(opts Options) (*Module, error) {
 		opts:          opts,
 		passthroughMu: &sync.Mutex{},
 		reporter: newCoalescingReporter(
+			opts.ClusterID,
 			opts.ObservedSink,
+			opts.PluginStatusSink,
 			opts.Logger,
+			opts.Clock,
 			opts.ReportRetryBase,
 			opts.ReportRetryMax,
 			opts.ShutdownFlushTimeout,
 		),
-		runDone: make(chan struct{}),
+		pluginsByName:       make(map[string]Plugin, len(opts.Plugins)),
+		runDone:             make(chan struct{}),
+		lastPluginCfgHashes: make(map[string]string),
 	}
 
 	// Build shared informer factories when not injected by the host framework.
 	pluginFactory := opts.PluginInformerFactory
-	if pluginFactory == nil && opts.Features.PluginUpgrade {
+	if pluginFactory == nil && (opts.Features.PluginUpgrade || len(opts.Plugins) > 0) {
 		pluginFactory = informers.NewSharedInformerFactoryWithOptions(
 			opts.KubeClient,
 			30*time.Second,
@@ -90,7 +113,7 @@ func NewModule(opts Options) (*Module, error) {
 		)
 	}
 	configFactory := opts.ConfigInformerFactory
-	if configFactory == nil && opts.Features.DeviceStack {
+	if configFactory == nil && (opts.Features.DeviceStack || len(opts.Plugins) > 0) {
 		if pluginFactory != nil && opts.ConfigNamespace == opts.PluginNamespace {
 			configFactory = pluginFactory
 		} else {
@@ -176,6 +199,15 @@ func NewModule(opts Options) (*Module, error) {
 		if opts.DynamicClient != nil {
 			stateClient = devicestack.NewDynamicStateClient(opts.DynamicClient, opts.StateNamespace)
 		}
+		var installers map[string]devicestack.ComponentInstaller
+		if len(opts.ComponentInstallers) > 0 {
+			installers = make(map[string]devicestack.ComponentInstaller, len(opts.ComponentInstallers))
+			for k, v := range opts.ComponentInstallers {
+				if strings.TrimSpace(k) != "" && v != nil {
+					installers[strings.TrimSpace(k)] = v
+				}
+			}
+		}
 		dsRec := devicestack.NewReconciler(opts.KubeClient, stateClient, devicestack.Config{
 			ClusterID:                     opts.ClusterID,
 			ConfigNamespace:               opts.ConfigNamespace,
@@ -188,6 +220,7 @@ func NewModule(opts Options) (*Module, error) {
 			PassthroughNodeSelector:       opts.Defaults.PassthroughNodeSelector,
 			PassthroughFailOnInitError:    opts.Defaults.PassthroughFailOnInitError,
 			PassthroughMu:                 m.passthroughMu,
+			ComponentInstallers:           installers,
 			RequeueInterval:               opts.Defaults.RequeueInterval,
 			Clock:                         opts.Clock,
 		})
@@ -203,6 +236,41 @@ func NewModule(opts Options) (*Module, error) {
 		m.deviceStackCtrl = dsCtrl
 	}
 
+	// Validate and initialize registered custom reconciliation Plugins.
+	pluginRT := PluginRuntime{
+		ClusterID:             opts.ClusterID,
+		PluginNamespace:       opts.PluginNamespace,
+		ConfigNamespace:       opts.ConfigNamespace,
+		StateNamespace:        opts.StateNamespace,
+		KubeClient:            opts.KubeClient,
+		DynamicClient:         opts.DynamicClient,
+		PluginInformerFactory: pluginFactory,
+		ConfigInformerFactory: configFactory,
+		StatusEmitter:         m.reporter,
+		Logger:                opts.Logger,
+		Clock:                 opts.Clock,
+	}
+	for _, p := range opts.Plugins {
+		if p == nil {
+			continue
+		}
+		name := strings.TrimSpace(p.Name())
+		if name == "" {
+			return nil, errors.New("registered plugin must have a non-empty Name()")
+		}
+		if _, reserved := reservedPluginNames[name]; reserved {
+			return nil, fmt.Errorf("plugin name %q is reserved by a built-in component", name)
+		}
+		if _, dup := m.pluginsByName[name]; dup {
+			return nil, fmt.Errorf("duplicate registered plugin name %q", name)
+		}
+		if err := p.Init(pluginRT); err != nil {
+			return nil, fmt.Errorf("init plugin %q: %w", name, err)
+		}
+		m.plugins = append(m.plugins, p)
+		m.pluginsByName[name] = p
+	}
+
 	if opts.DesiredSource != nil {
 		m.syncer = newSyncLoop(m)
 	}
@@ -215,13 +283,41 @@ func (m *Module) Name() string {
 	return "device-plugin-manager"
 }
 
-// Start launches all enabled sub-controllers, the coalesced status reporter, and the optional
-// cross-cluster pull-sync loop. It blocks until ctx is cancelled and gracefully drains all loops.
+// Hydrate loads persisted node switch statuses via StateHydrator once on startup so
+// historical terminal TaskIDs are never re-triggered. It is safe to call repeatedly
+// and runs automatically both in Start(ctx) and lazily in ApplyDesiredState(ctx, desired),
+// supporting host frameworks that run their own PG pull loop without DesiredSource.
+func (m *Module) Hydrate(ctx context.Context) error {
+	m.hydrateMu.Lock()
+	defer m.hydrateMu.Unlock()
+	if m.hydrated {
+		return nil
+	}
+	if m.opts.StateHydrator != nil && m.switchWorker != nil {
+		statuses, err := m.opts.StateHydrator.LoadNodeSwitchStatuses(ctx, m.opts.ClusterID)
+		if err != nil {
+			return err
+		}
+		m.switchWorker.HydrateStatuses(statuses)
+	}
+	m.hydrated = true
+	return nil
+}
+
+// Start launches all enabled sub-controllers, custom registered Plugins, the coalesced status
+// reporter, and the optional cross-cluster pull-sync loop. It blocks until ctx is cancelled
+// and gracefully drains all loops before flushing pending status reports.
 func (m *Module) Start(ctx context.Context) error {
 	if !m.started.CompareAndSwap(false, true) {
 		return errors.New("device-plugin manager module already started")
 	}
 	defer close(m.runDone)
+
+	// Best-effort eager hydration on startup so host-driven ApplyDesiredState calls
+	// benefit from restart deduplication even when DesiredSource is nil.
+	if err := m.Hydrate(ctx); err != nil {
+		m.opts.Logger.Warnf("initial state hydration failed (will retry before applying tasks): %v", err)
+	}
 
 	reporterStopCh := make(chan struct{})
 	go m.reporter.Run(reporterStopCh)
@@ -238,13 +334,26 @@ func (m *Module) Start(ctx context.Context) error {
 	if m.deviceStackCtrl != nil {
 		go m.deviceStackCtrl.Run(ctx)
 	}
+
+	var pluginWG sync.WaitGroup
+	for _, p := range m.plugins {
+		plugin := p
+		pluginWG.Add(1)
+		go func() {
+			defer pluginWG.Done()
+			if err := plugin.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				m.opts.Logger.Errorf("plugin %q exited with error: %v", plugin.Name(), err)
+			}
+		}()
+	}
+
 	if m.syncer != nil {
 		go m.syncer.Run(ctx)
 	}
 
 	<-ctx.Done()
 
-	// Drain pull-sync and all K8s reconcilers before flushing the reporter so no final status is lost.
+	// Drain pull-sync, built-in reconcilers, and custom plugins before flushing the reporter.
 	if m.syncer != nil {
 		m.syncer.Wait()
 	}
@@ -260,6 +369,7 @@ func (m *Module) Start(ctx context.Context) error {
 	if m.deviceStackCtrl != nil {
 		m.deviceStackCtrl.Wait()
 	}
+	pluginWG.Wait()
 
 	close(reporterStopCh)
 	m.reporter.Wait()
@@ -271,18 +381,26 @@ func (m *Module) Wait() {
 	<-m.runDone
 }
 
-// Ready reports whether all enabled informer-backed controllers have synced their caches.
+// Ready reports whether all enabled built-in controllers and registered custom Plugins are ready.
 func (m *Module) Ready() bool {
+	if !m.started.Load() {
+		return false
+	}
 	if m.deviceStackCtrl != nil && !m.deviceStackCtrl.Ready() {
 		return false
 	}
 	if m.upgradeCtrl != nil && !m.upgradeCtrl.Ready() {
 		return false
 	}
-	return m.started.Load()
+	for _, p := range m.plugins {
+		if !p.Ready() {
+			return false
+		}
+	}
+	return true
 }
 
-// Health returns a structured health snapshot across all sub-features and the sync/report loops.
+// Health returns a structured health snapshot across built-in features, custom Plugins, and sync/report loops.
 func (m *Module) Health() deviceplugin.HealthStatus {
 	comps := map[string]deviceplugin.ComponentHealth{
 		"deviceStack": {
@@ -328,6 +446,16 @@ func (m *Module) Health() deviceplugin.HealthStatus {
 
 	healthy := true
 	msg := "ok"
+	for _, p := range m.plugins {
+		ph := p.Health()
+		ph.Enabled = true
+		comps[p.Name()] = ph
+		if !ph.Healthy {
+			healthy = false
+			msg = fmt.Sprintf("plugin %q unhealthy: %s", p.Name(), ph.Message)
+		}
+	}
+
 	if m.syncer != nil {
 		rev, _, syncErr := m.syncer.Status()
 		comps["pullSync"] = deviceplugin.ComponentHealth{
@@ -363,14 +491,21 @@ func (m *Module) Health() deviceplugin.HealthStatus {
 	}
 }
 
-// ApplyDesiredState converges all enabled sub-features toward a declarative ClusterDesiredState
-// snapshot (called periodically by the PG pull-sync loop or directly by a host framework).
+// ApplyDesiredState converges all enabled built-in features and registered custom Plugins
+// toward a declarative ClusterDesiredState snapshot (called by SyncLoop or directly by a host pull loop).
 func (m *Module) ApplyDesiredState(ctx context.Context, desired api.ClusterDesiredState) error {
 	if desired.ClusterID == "" {
 		desired.ClusterID = m.opts.ClusterID
 	}
 	if err := desired.Validate(m.opts.PluginNamespace); err != nil {
 		return fmt.Errorf("invalid desired state: %w", err)
+	}
+
+	// Ensure state hydration completed before applying any NodeGPUModeTasks (covers host-owned pull loops).
+	if len(desired.NodeGPUModeTasks) > 0 {
+		if err := m.Hydrate(ctx); err != nil {
+			return fmt.Errorf("hydrate persisted switch statuses before applying desired tasks: %w", err)
+		}
 	}
 
 	m.applyMu.Lock()
@@ -441,19 +576,58 @@ func (m *Module) ApplyDesiredState(ctx context.Context, desired api.ClusterDesir
 		}
 	}
 
+	// 5. Route ClusterDesiredState.Extensions[pluginName] to registered custom Plugins (deduplicated by hash).
+	for _, p := range m.plugins {
+		name := p.Name()
+		raw, ok := desired.Extensions[name]
+		if !ok {
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		h := hex.EncodeToString(sum[:8])
+		if m.lastPluginCfgHashes[name] == h {
+			continue
+		}
+		if err := p.ApplyConfig(ctx, raw); err != nil {
+			errs = append(errs, fmt.Errorf("apply config for plugin %q: %w", name, err))
+			continue
+		}
+		m.lastPluginCfgHashes[name] = h
+	}
+
 	return errors.Join(errs...)
 }
 
 // IngestHardwareReport feeds a NodeHardwareReport directly in-process from a host maas-manager's
-// existing agent heartbeat/reporting handler without requiring a dedicated HTTP endpoint.
-func (m *Module) IngestHardwareReport(_ context.Context, report api.NodeHardwareReport) error {
-	if m.deviceStackCtrl == nil {
-		return fmt.Errorf("%w: deviceStack", ErrFeatureDisabled)
-	}
+// existing agent heartbeat/reporting handler to DeviceStack and any registered HardwareAwarePlugin.
+func (m *Module) IngestHardwareReport(ctx context.Context, report api.NodeHardwareReport) error {
 	if report.ClusterID == "" {
 		report.ClusterID = m.opts.ClusterID
 	}
-	return m.deviceStackCtrl.RecordHardwareReport(report)
+	if err := report.Validate(); err != nil {
+		return err
+	}
+
+	handled := false
+	var errs []error
+	if m.deviceStackCtrl != nil {
+		handled = true
+		if err := m.deviceStackCtrl.RecordHardwareReport(report); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, p := range m.plugins {
+		if hwp, ok := p.(HardwareAwarePlugin); ok {
+			handled = true
+			if err := hwp.OnHardwareReport(ctx, report); err != nil {
+				errs = append(errs, fmt.Errorf("plugin %q hardware report: %w", p.Name(), err))
+			}
+		}
+	}
+	if !handled {
+		return fmt.Errorf("%w: deviceStack", ErrFeatureDisabled)
+	}
+	return errors.Join(errs...)
 }
 
 // SubmitNodeSwitch imperatively enqueues a single node GPU mode switch (used by HTTP bridge or direct host calls).

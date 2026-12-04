@@ -2,6 +2,9 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,12 +38,21 @@ type pendingDeviceStack struct {
 	deliveredSeq uint64
 }
 
+type pendingPluginStatus struct {
+	record       api.PluginStatusRecord
+	seq          uint64
+	deliveredSeq uint64
+}
+
 // coalescingReporter decouples local Kubernetes reconciliation from remote PG/control-plane
 // status reporting. Latest snapshots per entity key are coalesced without dropping terminal
 // updates, retried with bounded exponential backoff, and flushed once on graceful shutdown.
 type coalescingReporter struct {
+	clusterID       string
 	sink            ObservedStateSink
+	pluginSink      PluginStatusSink
 	logger          deviceplugin.Logger
+	clock           func() time.Time
 	retryBase       time.Duration
 	retryMax        time.Duration
 	shutdownTimeout time.Duration
@@ -48,23 +60,33 @@ type coalescingReporter struct {
 	wakeCh chan struct{}
 	doneCh chan struct{}
 
-	mu          sync.Mutex
-	seqGen      uint64
-	bootstrap   *pendingBootstrap
-	upgrade     *pendingUpgrade
-	switches    map[string]*pendingSwitch
-	deviceStack map[string]*pendingDeviceStack
-	lastErr     string
+	mu             sync.Mutex
+	seqGen         uint64
+	bootstrap      *pendingBootstrap
+	upgrade        *pendingUpgrade
+	switches       map[string]*pendingSwitch
+	deviceStack    map[string]*pendingDeviceStack
+	pluginStatuses map[string]*pendingPluginStatus
+	lastErr        string
 }
 
 func newCoalescingReporter(
+	clusterID string,
 	sink ObservedStateSink,
+	pluginSink PluginStatusSink,
 	logger deviceplugin.Logger,
+	clock func() time.Time,
 	retryBase, retryMax, shutdownTimeout time.Duration,
 ) *coalescingReporter {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
 	return &coalescingReporter{
+		clusterID:       clusterID,
 		sink:            sink,
+		pluginSink:      pluginSink,
 		logger:          logger,
+		clock:           clock,
 		retryBase:       retryBase,
 		retryMax:        retryMax,
 		shutdownTimeout: shutdownTimeout,
@@ -72,7 +94,46 @@ func newCoalescingReporter(
 		doneCh:          make(chan struct{}),
 		switches:        make(map[string]*pendingSwitch),
 		deviceStack:     make(map[string]*pendingDeviceStack),
+		pluginStatuses:  make(map[string]*pendingPluginStatus),
 	}
+}
+
+// Emit implements StatusEmitter for registered custom Plugins.
+func (r *coalescingReporter) Emit(pluginName, entityKey string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal plugin %q status payload: %w", pluginName, err)
+	}
+	r.EmitRaw(pluginName, entityKey, raw)
+	return nil
+}
+
+// EmitRaw implements StatusEmitter for pre-encoded JSON status snapshots.
+func (r *coalescingReporter) EmitRaw(pluginName, entityKey string, payload json.RawMessage) {
+	name := strings.TrimSpace(pluginName)
+	if name == "" {
+		return
+	}
+	rec := api.PluginStatusRecord{
+		ClusterID:  r.clusterID,
+		PluginName: name,
+		EntityKey:  strings.TrimSpace(entityKey),
+		Payload:    append(json.RawMessage(nil), payload...),
+		UpdatedAt:  r.clock(),
+	}
+	key := rec.StorageKey()
+
+	r.mu.Lock()
+	r.seqGen++
+	entry, ok := r.pluginStatuses[key]
+	if !ok {
+		entry = &pendingPluginStatus{}
+		r.pluginStatuses[key] = entry
+	}
+	entry.record = rec
+	entry.seq = r.seqGen
+	r.mu.Unlock()
+	r.wake()
 }
 
 func (r *coalescingReporter) EnqueueBootstrap(st api.PassthroughBootstrapStatus) {
@@ -235,6 +296,11 @@ func (r *coalescingReporter) flushPending(ctx context.Context) bool {
 			st   api.NodeDeviceStackStatus
 			seq  uint64
 		}
+		plugins []struct {
+			key string
+			rec api.PluginStatusRecord
+			seq uint64
+		}
 	}
 
 	var b batch
@@ -265,6 +331,15 @@ func (r *coalescingReporter) flushPending(ctx context.Context) bool {
 				st   api.NodeDeviceStackStatus
 				seq  uint64
 			}{node: node, st: item.status, seq: item.seq})
+		}
+	}
+	for key, item := range r.pluginStatuses {
+		if item.seq > item.deliveredSeq {
+			b.plugins = append(b.plugins, struct {
+				key string
+				rec api.PluginStatusRecord
+				seq uint64
+			}{key: key, rec: item.record, seq: item.seq})
 		}
 	}
 	r.mu.Unlock()
@@ -326,6 +401,31 @@ func (r *coalescingReporter) flushPending(ctx context.Context) bool {
 			}
 			r.mu.Unlock()
 		}
+	}
+
+	if r.pluginSink != nil {
+		for _, item := range b.plugins {
+			if err := r.pluginSink.ReportPluginStatus(ctx, item.rec); err != nil {
+				allOK = false
+				lastErr = err.Error()
+				r.logger.Warnf("report plugin status for %q failed: %v", item.key, err)
+			} else {
+				r.mu.Lock()
+				if cur := r.pluginStatuses[item.key]; cur != nil && item.seq > cur.deliveredSeq {
+					cur.deliveredSeq = item.seq
+				}
+				r.mu.Unlock()
+			}
+		}
+	} else if len(b.plugins) > 0 {
+		// Mark delivered when no PluginStatusSink is configured so items do not accumulate.
+		r.mu.Lock()
+		for _, item := range b.plugins {
+			if cur := r.pluginStatuses[item.key]; cur != nil && item.seq > cur.deliveredSeq {
+				cur.deliveredSeq = item.seq
+			}
+		}
+		r.mu.Unlock()
 	}
 
 	r.mu.Lock()

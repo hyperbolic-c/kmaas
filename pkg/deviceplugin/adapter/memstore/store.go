@@ -2,6 +2,7 @@ package memstore
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ var (
 	_ dpcontroller.Store           = (*Store)(nil)
 	_ dpmanager.DesiredStateSource = (*Store)(nil)
 	_ dpmanager.ObservedStateSink  = (*Store)(nil)
+	_ dpmanager.PluginStatusSink   = (*Store)(nil)
 	_ dpmanager.StateHydrator      = (*Store)(nil)
 )
 
@@ -68,6 +70,14 @@ func (s *Store) UpsertClusterConfig(_ context.Context, clusterID string, patch d
 	if patch.DeviceStack != nil {
 		cp := *patch.DeviceStack
 		cur.DeviceStack = &cp
+	}
+	if len(patch.Extensions) > 0 {
+		if cur.Extensions == nil {
+			cur.Extensions = make(map[string]json.RawMessage, len(patch.Extensions))
+		}
+		for k, v := range patch.Extensions {
+			cur.Extensions[k] = append(json.RawMessage(nil), v...)
+		}
 	}
 	cur.UpdatedAt = time.Now().UTC()
 	cur.Revision = s.computeRevisionLocked(clusterID)
@@ -171,6 +181,14 @@ func (s *Store) SaveClusterObserved(_ context.Context, status api.ClusterObserve
 			cur.PluginUpgrade = &incoming
 		}
 	}
+	if len(status.Extensions) > 0 {
+		if cur.Extensions == nil {
+			cur.Extensions = make(map[string]json.RawMessage, len(status.Extensions))
+		}
+		for k, v := range status.Extensions {
+			cur.Extensions[k] = append(json.RawMessage(nil), v...)
+		}
+	}
 	if !status.UpdatedAt.IsZero() {
 		cur.UpdatedAt = status.UpdatedAt
 	} else {
@@ -195,6 +213,12 @@ func (s *Store) GetClusterObserved(_ context.Context, clusterID string) (*api.Cl
 	if cur.PluginUpgrade != nil {
 		u := *cur.PluginUpgrade
 		cp.PluginUpgrade = &u
+	}
+	if len(cur.Extensions) > 0 {
+		cp.Extensions = make(map[string]json.RawMessage, len(cur.Extensions))
+		for k, v := range cur.Extensions {
+			cp.Extensions[k] = append(json.RawMessage(nil), v...)
+		}
 	}
 	return &cp, nil
 }
@@ -333,6 +357,17 @@ func (s *Store) ReportNodeDeviceStack(ctx context.Context, status api.NodeDevice
 	return s.SaveNodeDeviceStack(ctx, status)
 }
 
+// ReportPluginStatus implements dpmanager.PluginStatusSink.
+func (s *Store) ReportPluginStatus(ctx context.Context, record api.PluginStatusRecord) error {
+	return s.SaveClusterObserved(ctx, api.ClusterObservedStatus{
+		ClusterID: record.ClusterID,
+		Extensions: map[string]json.RawMessage{
+			record.StorageKey(): append(json.RawMessage(nil), record.Payload...),
+		},
+		UpdatedAt: record.UpdatedAt,
+	})
+}
+
 // --- internal helpers ---
 
 func (s *Store) ensureDesiredLocked(clusterID string) *api.ClusterDesiredState {
@@ -370,6 +405,12 @@ func (s *Store) snapshotDesiredLocked(clusterID string) *api.ClusterDesiredState
 		if cur.DeviceStack != nil {
 			d := *cur.DeviceStack
 			out.DeviceStack = &d
+		}
+		if len(cur.Extensions) > 0 {
+			out.Extensions = make(map[string]json.RawMessage, len(cur.Extensions))
+			for k, v := range cur.Extensions {
+				out.Extensions[k] = append(json.RawMessage(nil), v...)
+			}
 		}
 	} else {
 		out.ClusterID = clusterID

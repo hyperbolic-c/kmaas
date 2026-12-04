@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/sangfor/maas/pkg/api"
@@ -11,11 +12,12 @@ import (
 var ErrClusterNotFound = errors.New("cluster not found")
 
 // ClusterConfigPatch updates one or more cluster-level desired specifications atomically.
-// Nil fields are left unchanged in the underlying store.
+// Nil fields are left unchanged in the underlying store; Extensions merges keys into existing extensions.
 type ClusterConfigPatch struct {
 	PassthroughBootstrap *api.PassthroughBootstrapSpec `json:"passthroughBootstrap,omitempty"`
 	PluginUpgrade        *api.PluginUpgradeSpec        `json:"pluginUpgrade,omitempty"`
 	DeviceStack          *api.DeviceStackConfig        `json:"deviceStack,omitempty"`
+	Extensions           map[string]json.RawMessage    `json:"extensions,omitempty"`
 }
 
 // DesiredStateStore persists desired device-plugin configuration in the management cluster (e.g., PG).

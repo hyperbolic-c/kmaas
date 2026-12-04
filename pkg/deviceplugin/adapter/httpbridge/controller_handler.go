@@ -2,8 +2,10 @@ package httpbridge
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -57,12 +59,15 @@ func (h *ControllerHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/gpu-mode", h.withClusterOrAdminAuth(h.handleListClusterGPUModes))
 	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/nodes/{nodeName}/device-stack", h.withAdminAuth(h.handleGetNodeDeviceStack))
 	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/device-stacks", h.withAdminAuth(h.handleListClusterDeviceStacks))
+	mux.HandleFunc("PUT /api/v1/clusters/{clusterId}/plugins/{pluginName}/config", h.withAdminAuth(h.handleSetPluginConfig))
+	mux.HandleFunc("GET /api/v1/clusters/{clusterId}/plugins/{pluginName}/status", h.withAdminAuth(h.handleGetPluginStatus))
 
 	// Status report / callback endpoints from compute-cluster maas-manager.
 	mux.HandleFunc("POST /api/v1/callbacks/node-gpu-mode", h.handleSwitchCallback)
 	mux.HandleFunc("POST /api/v1/callbacks/plugin-upgrade", h.handleUpgradeCallback)
 	mux.HandleFunc("POST /api/v1/callbacks/passthrough-plugin", h.handleBootstrapCallback)
 	mux.HandleFunc("POST /api/v1/callbacks/device-stack", h.handleDeviceStackCallback)
+	mux.HandleFunc("POST /api/v1/callbacks/plugin-status", h.handlePluginStatusCallback)
 }
 
 func (h *ControllerHandler) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -398,6 +403,62 @@ func (h *ControllerHandler) handleDeviceStackCallback(w http.ResponseWriter, r *
 		return
 	}
 	if err := h.mod.RecordNodeDeviceStackStatus(r.Context(), status); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
+}
+
+func (h *ControllerHandler) handleSetPluginConfig(w http.ResponseWriter, r *http.Request) {
+	clusterID := r.PathValue("clusterId")
+	pluginName := r.PathValue("pluginName")
+	r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read body: %v", err))
+		return
+	}
+	rev, err := h.mod.SetPluginConfig(r.Context(), clusterID, pluginName, json.RawMessage(raw))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"clusterId": clusterID, "pluginName": pluginName, "revision": rev})
+}
+
+func (h *ControllerHandler) handleGetPluginStatus(w http.ResponseWriter, r *http.Request) {
+	clusterID := r.PathValue("clusterId")
+	pluginName := r.PathValue("pluginName")
+	entityKey := strings.TrimSpace(r.URL.Query().Get("entityKey"))
+	raw, err := h.mod.GetPluginStatus(r.Context(), clusterID, pluginName, entityKey)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(raw) == 0 {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no status recorded for plugin %q", pluginName))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (h *ControllerHandler) handlePluginStatusCallback(w http.ResponseWriter, r *http.Request) {
+	var record api.PluginStatusRecord
+	if err := decodeJSONStrict(w, r, &record); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if strings.TrimSpace(record.ClusterID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "clusterId is required in callback")
+		return
+	}
+	if err := h.authenticateCluster(record.ClusterID, r.Header.Get("Authorization")); err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err := h.mod.RecordPluginStatus(r.Context(), record); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

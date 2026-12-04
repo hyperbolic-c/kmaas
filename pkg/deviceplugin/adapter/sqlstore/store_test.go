@@ -31,6 +31,7 @@ type fakeClusterDesiredRow struct {
 	passRaw   []byte
 	upgRaw    []byte
 	stackRaw  []byte
+	extRaw    []byte
 	updatedAt time.Time
 }
 
@@ -50,6 +51,7 @@ type fakeClusterObservedRow struct {
 	bootInst  string
 	bootSeq   int64
 	upgRaw    []byte
+	extRaw    []byte
 	updatedAt time.Time
 }
 
@@ -112,7 +114,8 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 			passRaw:   toBytes(args[2].Value),
 			upgRaw:    toBytes(args[3].Value),
 			stackRaw:  toBytes(args[4].Value),
-			updatedAt: args[5].Value.(time.Time),
+			extRaw:    toBytes(args[5].Value),
+			updatedAt: args[6].Value.(time.Time),
 		}
 	case strings.Contains(q, "INSERT INTO maas_dp_node_switch_desired"):
 		cid := args[0].Value.(string)
@@ -141,7 +144,8 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 			bootInst:  args[3].Value.(string),
 			bootSeq:   args[4].Value.(int64),
 			upgRaw:    toBytes(args[5].Value),
-			updatedAt: args[6].Value.(time.Time),
+			extRaw:    toBytes(args[6].Value),
+			updatedAt: args[7].Value.(time.Time),
 		}
 	case strings.Contains(q, "INSERT INTO maas_dp_node_observed") && strings.Contains(q, "switch_status"):
 		cid := args[0].Value.(string)
@@ -187,11 +191,11 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		cid := args[0].Value.(string)
 		row, ok := c.state.clusterDesired[cid]
 		if !ok {
-			return &fakeRows{cols: []string{"revision", "passthrough_spec", "upgrade_spec", "device_stack_spec", "updated_at"}}, nil
+			return &fakeRows{cols: []string{"revision", "passthrough_spec", "upgrade_spec", "device_stack_spec", "extensions", "updated_at"}}, nil
 		}
 		return &fakeRows{
-			cols: []string{"revision", "passthrough_spec", "upgrade_spec", "device_stack_spec", "updated_at"},
-			data: [][]driver.Value{{row.rev, row.passRaw, row.upgRaw, row.stackRaw, row.updatedAt}},
+			cols: []string{"revision", "passthrough_spec", "upgrade_spec", "device_stack_spec", "extensions", "updated_at"},
+			data: [][]driver.Value{{row.rev, row.passRaw, row.upgRaw, row.stackRaw, row.extRaw, row.updatedAt}},
 		}, nil
 
 	case strings.Contains(q, "FROM maas_dp_node_switch_desired"):
@@ -209,11 +213,11 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		cid := args[0].Value.(string)
 		row, ok := c.state.clusterObserved[cid]
 		if !ok {
-			return &fakeRows{cols: []string{"observed_revision", "bootstrap_status", "upgrade_status", "updated_at"}}, nil
+			return &fakeRows{cols: []string{"observed_revision", "bootstrap_status", "upgrade_status", "extensions", "updated_at"}}, nil
 		}
 		return &fakeRows{
-			cols: []string{"observed_revision", "bootstrap_status", "upgrade_status", "updated_at"},
-			data: [][]driver.Value{{row.obsRev, row.bootRaw, row.upgRaw, row.updatedAt}},
+			cols: []string{"observed_revision", "bootstrap_status", "upgrade_status", "extensions", "updated_at"},
+			data: [][]driver.Value{{row.obsRev, row.bootRaw, row.upgRaw, row.extRaw, row.updatedAt}},
 		}, nil
 
 	case strings.Contains(q, "SELECT switch_status FROM maas_dp_node_observed") && strings.Contains(q, "AND node_name = $2"):

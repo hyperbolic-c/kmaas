@@ -14,7 +14,6 @@ type syncLoop struct {
 	doneCh chan struct{}
 
 	mu            sync.RWMutex
-	hydrated      bool
 	lastRevision  string
 	lastSyncAt    time.Time
 	lastSyncError string
@@ -62,9 +61,9 @@ func (s *syncLoop) Wait() {
 }
 
 func (s *syncLoop) syncOnce(ctx context.Context) error {
-	// Step 1: Hydrate prior node switch statuses before applying any pulled tasks
-	// so terminal historical TaskIDs are never re-executed after a manager restart.
-	if err := s.ensureHydrated(ctx); err != nil {
+	// Step 1: Ensure persisted switch statuses are hydrated via ManagerModule before applying
+	// any pulled tasks so terminal historical TaskIDs are never re-executed after a restart.
+	if err := s.mod.Hydrate(ctx); err != nil {
 		s.recordError(err)
 		return err
 	}
@@ -99,28 +98,6 @@ func (s *syncLoop) syncOnce(ctx context.Context) error {
 	}
 
 	s.recordSuccess(effRev)
-	return nil
-}
-
-func (s *syncLoop) ensureHydrated(ctx context.Context) error {
-	s.mu.RLock()
-	already := s.hydrated
-	s.mu.RUnlock()
-	if already {
-		return nil
-	}
-
-	if s.mod.opts.StateHydrator != nil && s.mod.switchWorker != nil {
-		statuses, err := s.mod.opts.StateHydrator.LoadNodeSwitchStatuses(ctx, s.mod.opts.ClusterID)
-		if err != nil {
-			return err
-		}
-		s.mod.switchWorker.HydrateStatuses(statuses)
-	}
-
-	s.mu.Lock()
-	s.hydrated = true
-	s.mu.Unlock()
 	return nil
 }
 

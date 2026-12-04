@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS maas_dp_cluster_desired (
     passthrough_spec  JSONB,
     upgrade_spec      JSONB,
     device_stack_spec JSONB,
+    extensions        JSONB,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS maas_dp_cluster_observed (
     bootstrap_instance   TEXT NOT NULL DEFAULT '',
     bootstrap_seq        BIGINT NOT NULL DEFAULT 0,
     upgrade_status       JSONB,
+    extensions           JSONB,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

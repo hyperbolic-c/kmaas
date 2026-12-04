@@ -18,6 +18,7 @@ var (
 	_ dpcontroller.Store           = (*Store)(nil)
 	_ dpmanager.DesiredStateSource = (*Store)(nil)
 	_ dpmanager.ObservedStateSink  = (*Store)(nil)
+	_ dpmanager.PluginStatusSink   = (*Store)(nil)
 	_ dpmanager.StateHydrator      = (*Store)(nil)
 )
 
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS maas_dp_cluster_desired (
     passthrough_spec  JSONB,
     upgrade_spec      JSONB,
     device_stack_spec JSONB,
+    extensions        JSONB,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -54,6 +56,7 @@ CREATE TABLE IF NOT EXISTS maas_dp_cluster_observed (
     bootstrap_instance   TEXT NOT NULL DEFAULT '',
     bootstrap_seq        BIGINT NOT NULL DEFAULT 0,
     upgrade_status       JSONB,
+    extensions           JSONB,
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -122,6 +125,14 @@ func (s *Store) UpsertClusterConfig(ctx context.Context, clusterID string, patch
 	if patch.DeviceStack != nil {
 		cp := *patch.DeviceStack
 		cur.DeviceStack = &cp
+	}
+	if len(patch.Extensions) > 0 {
+		if cur.Extensions == nil {
+			cur.Extensions = make(map[string]json.RawMessage, len(patch.Extensions))
+		}
+		for k, v := range patch.Extensions {
+			cur.Extensions[k] = append(json.RawMessage(nil), v...)
+		}
 	}
 
 	tasks, err := loadNodeTasksTx(ctx, tx, clusterID)
@@ -334,9 +345,17 @@ func (s *Store) SaveClusterObserved(ctx context.Context, status api.ClusterObser
 			cur.PluginUpgrade = &incoming
 		}
 	}
+	if len(status.Extensions) > 0 {
+		if cur.Extensions == nil {
+			cur.Extensions = make(map[string]json.RawMessage, len(status.Extensions))
+		}
+		for k, v := range status.Extensions {
+			cur.Extensions[k] = append(json.RawMessage(nil), v...)
+		}
+	}
 	cur.UpdatedAt = time.Now().UTC()
 
-	var bootRaw, upgRaw []byte
+	var bootRaw, upgRaw, extRaw []byte
 	var bootInst string
 	var bootSeq int64
 	if cur.PassthroughBootstrap != nil {
@@ -353,19 +372,26 @@ func (s *Store) SaveClusterObserved(ctx context.Context, status api.ClusterObser
 			return fmt.Errorf("marshal upgrade status: %w", err)
 		}
 	}
+	if len(cur.Extensions) > 0 {
+		extRaw, err = json.Marshal(cur.Extensions)
+		if err != nil {
+			return fmt.Errorf("marshal observed extensions: %w", err)
+		}
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO maas_dp_cluster_observed
-			(cluster_id, observed_revision, bootstrap_status, bootstrap_instance, bootstrap_seq, upgrade_status, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+			(cluster_id, observed_revision, bootstrap_status, bootstrap_instance, bootstrap_seq, upgrade_status, extensions, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (cluster_id) DO UPDATE SET
 			observed_revision  = EXCLUDED.observed_revision,
 			bootstrap_status   = EXCLUDED.bootstrap_status,
 			bootstrap_instance = EXCLUDED.bootstrap_instance,
 			bootstrap_seq      = EXCLUDED.bootstrap_seq,
 			upgrade_status     = EXCLUDED.upgrade_status,
+			extensions         = EXCLUDED.extensions,
 			updated_at         = EXCLUDED.updated_at
-	`, cur.ClusterID, cur.ObservedRevision, nullableBytes(bootRaw), bootInst, bootSeq, nullableBytes(upgRaw), cur.UpdatedAt)
+	`, cur.ClusterID, cur.ObservedRevision, nullableBytes(bootRaw), bootInst, bootSeq, nullableBytes(upgRaw), nullableBytes(extRaw), cur.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert cluster observed: %w", err)
 	}
@@ -628,6 +654,17 @@ func (s *Store) ReportNodeDeviceStack(ctx context.Context, status api.NodeDevice
 	return s.SaveNodeDeviceStack(ctx, status)
 }
 
+// ReportPluginStatus implements dpmanager.PluginStatusSink.
+func (s *Store) ReportPluginStatus(ctx context.Context, record api.PluginStatusRecord) error {
+	return s.SaveClusterObserved(ctx, api.ClusterObservedStatus{
+		ClusterID: record.ClusterID,
+		Extensions: map[string]json.RawMessage{
+			record.StorageKey(): append(json.RawMessage(nil), record.Payload...),
+		},
+		UpdatedAt: record.UpdatedAt,
+	})
+}
+
 // --- SQL tx helpers ---
 
 func loadClusterDesiredTx(ctx context.Context, tx *sql.Tx, clusterID string) (*api.ClusterDesiredState, error) {
@@ -636,13 +673,14 @@ func loadClusterDesiredTx(ctx context.Context, tx *sql.Tx, clusterID string) (*a
 		passRaw   []byte
 		upgRaw    []byte
 		stackRaw  []byte
+		extRaw    []byte
 		updatedAt time.Time
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT revision, passthrough_spec, upgrade_spec, device_stack_spec, updated_at
+		SELECT revision, passthrough_spec, upgrade_spec, device_stack_spec, extensions, updated_at
 		FROM maas_dp_cluster_desired
 		WHERE cluster_id = $1
-	`, clusterID).Scan(&rev, &passRaw, &upgRaw, &stackRaw, &updatedAt)
+	`, clusterID).Scan(&rev, &passRaw, &upgRaw, &stackRaw, &extRaw, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -675,6 +713,13 @@ func loadClusterDesiredTx(ctx context.Context, tx *sql.Tx, clusterID string) (*a
 			return nil, fmt.Errorf("unmarshal device_stack_spec: %w", err)
 		}
 		out.DeviceStack = &d
+	}
+	if len(extRaw) > 0 {
+		var ext map[string]json.RawMessage
+		if err := json.Unmarshal(extRaw, &ext); err != nil {
+			return nil, fmt.Errorf("unmarshal desired extensions: %w", err)
+		}
+		out.Extensions = ext
 	}
 	return out, nil
 }
@@ -732,6 +777,7 @@ func upsertClusterDesiredRowTx(ctx context.Context, tx *sql.Tx, desired *api.Clu
 		passRaw  []byte
 		upgRaw   []byte
 		stackRaw []byte
+		extRaw   []byte
 		err      error
 	)
 	if desired.PassthroughBootstrap != nil {
@@ -752,17 +798,24 @@ func upsertClusterDesiredRowTx(ctx context.Context, tx *sql.Tx, desired *api.Clu
 			return fmt.Errorf("marshal device_stack_spec: %w", err)
 		}
 	}
+	if len(desired.Extensions) > 0 {
+		extRaw, err = json.Marshal(desired.Extensions)
+		if err != nil {
+			return fmt.Errorf("marshal desired extensions: %w", err)
+		}
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO maas_dp_cluster_desired
-			(cluster_id, revision, passthrough_spec, upgrade_spec, device_stack_spec, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+			(cluster_id, revision, passthrough_spec, upgrade_spec, device_stack_spec, extensions, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (cluster_id) DO UPDATE SET
 			revision          = EXCLUDED.revision,
 			passthrough_spec  = EXCLUDED.passthrough_spec,
 			upgrade_spec      = EXCLUDED.upgrade_spec,
 			device_stack_spec = EXCLUDED.device_stack_spec,
+			extensions        = EXCLUDED.extensions,
 			updated_at        = EXCLUDED.updated_at
-	`, desired.ClusterID, desired.Revision, nullableBytes(passRaw), nullableBytes(upgRaw), nullableBytes(stackRaw), desired.UpdatedAt)
+	`, desired.ClusterID, desired.Revision, nullableBytes(passRaw), nullableBytes(upgRaw), nullableBytes(stackRaw), nullableBytes(extRaw), desired.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert cluster desired: %w", err)
 	}
@@ -774,13 +827,14 @@ func loadClusterObservedTx(ctx context.Context, tx *sql.Tx, clusterID string) (*
 		rev       string
 		bootRaw   []byte
 		upgRaw    []byte
+		extRaw    []byte
 		updatedAt time.Time
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT observed_revision, bootstrap_status, upgrade_status, updated_at
+		SELECT observed_revision, bootstrap_status, upgrade_status, extensions, updated_at
 		FROM maas_dp_cluster_observed
 		WHERE cluster_id = $1
-	`, clusterID).Scan(&rev, &bootRaw, &upgRaw, &updatedAt)
+	`, clusterID).Scan(&rev, &bootRaw, &upgRaw, &extRaw, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -805,6 +859,13 @@ func loadClusterObservedTx(ctx context.Context, tx *sql.Tx, clusterID string) (*
 			return nil, fmt.Errorf("unmarshal upgrade_status: %w", err)
 		}
 		out.PluginUpgrade = &u
+	}
+	if len(extRaw) > 0 {
+		var ext map[string]json.RawMessage
+		if err := json.Unmarshal(extRaw, &ext); err != nil {
+			return nil, fmt.Errorf("unmarshal observed extensions: %w", err)
+		}
+		out.Extensions = ext
 	}
 	return out, nil
 }

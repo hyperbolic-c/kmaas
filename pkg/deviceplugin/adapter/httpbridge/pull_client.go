@@ -20,6 +20,7 @@ const maxHTTPBodyBytes = 2 << 20 // 2 MiB
 var (
 	_ dpmanager.DesiredStateSource = (*HTTPPullClient)(nil)
 	_ dpmanager.ObservedStateSink  = (*HTTPPullClient)(nil)
+	_ dpmanager.PluginStatusSink   = (*HTTPPullClient)(nil)
 	_ dpmanager.StateHydrator      = (*HTTPPullClient)(nil)
 )
 
@@ -132,6 +133,10 @@ func (c *HTTPPullClient) ReportNodeSwitchStatus(ctx context.Context, status api.
 
 func (c *HTTPPullClient) ReportNodeDeviceStack(ctx context.Context, status api.NodeDeviceStackStatus) error {
 	return c.postJSON(ctx, "/api/v1/callbacks/device-stack", status)
+}
+
+func (c *HTTPPullClient) ReportPluginStatus(ctx context.Context, record api.PluginStatusRecord) error {
+	return c.postJSON(ctx, "/api/v1/callbacks/plugin-status", record)
 }
 
 func (c *HTTPPullClient) postJSON(ctx context.Context, path string, payloadObj any) error {
