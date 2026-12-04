@@ -111,13 +111,54 @@ func New(client kubernetes.Interface, cfg Config) *Bootstrapper {
 	}
 }
 
+// ApplySpec dynamically updates mutable passthrough bootstrap settings (e.g., from PG pull-sync).
+func (b *Bootstrapper) ApplySpec(spec api.PassthroughBootstrapSpec) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cfg.Enabled = spec.Enabled
+	if strings.TrimSpace(spec.Image) != "" {
+		b.cfg.Image = strings.TrimSpace(spec.Image)
+	}
+	b.cfg.RuntimeClassName = strings.TrimSpace(spec.RuntimeClassName)
+	if len(spec.NodeSelector) > 0 {
+		copied := make(map[string]string, len(spec.NodeSelector))
+		for k, v := range spec.NodeSelector {
+			copied[k] = v
+		}
+		b.cfg.NodeSelector = copied
+	} else {
+		b.cfg.NodeSelector = nil
+	}
+	if spec.FailOnInitError != nil {
+		b.cfg.FailOnInitError = *spec.FailOnInitError
+	}
+}
+
+func (b *Bootstrapper) snapshotMutableConfig() (enabled bool, image, runtimeClass string, nodeSelector map[string]string, failOnInitErr bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	enabled = b.cfg.Enabled
+	image = b.cfg.Image
+	runtimeClass = b.cfg.RuntimeClassName
+	failOnInitErr = b.cfg.FailOnInitError
+	if len(b.cfg.NodeSelector) > 0 {
+		nodeSelector = make(map[string]string, len(b.cfg.NodeSelector))
+		for k, v := range b.cfg.NodeSelector {
+			nodeSelector[k] = v
+		}
+	}
+	return enabled, image, runtimeClass, nodeSelector, failOnInitErr
+}
+
 // Reconcile performs one idempotent bootstrap pass.
 func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
+	enabled, cfgImage, cfgRuntimeClass, cfgNodeSelector, cfgFailOnInit := b.snapshotMutableConfig()
+
 	// Guard 1: Explicitly disabled via configuration.
-	if !b.cfg.Enabled {
+	if !enabled {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseDisabled,
 				api.ReasonBootstrapDisabled,
@@ -132,7 +173,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if err != nil && !apierrors.IsNotFound(err) {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -147,7 +188,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	//   resume read-only rollout & GPU registration tracking until Ready.
 	// - If unmanaged (pre-existing external/user DS), preserve untouched and settle as AlreadyPresent.
 	if err == nil {
-		return b.evaluateExistingDaemonSet(ctx, existingDS)
+		return b.evaluateExistingDaemonSet(ctx, existingDS, cfgImage)
 	}
 
 	// Guard 2b: Check persisted cluster-level delete intent (survives restarts across delete-daemonset)
@@ -156,7 +197,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -168,7 +209,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if b.wasCreatedByThisRun() || (stateCM != nil && stateCM.Data[manifests.StateKeyPassthroughDeleted] == "true") {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				true,
 				api.PassthroughPhaseSkipped,
 				api.ReasonVGPUOnlyCluster,
@@ -184,7 +225,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -196,7 +237,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if extWorkload != "" {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseSkipped,
 				api.ReasonExternalPluginDetected,
@@ -215,7 +256,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -227,7 +268,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if skipMsg != "" {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseSkipped,
 				api.ReasonVGPUOnlyCluster,
@@ -244,7 +285,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if stateAfterLock, cmErr := b.getBootstrapStateConfigMap(ctx); cmErr != nil {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -255,7 +296,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	} else if stateAfterLock != nil && stateAfterLock.Data[manifests.StateKeyPassthroughDeleted] == "true" {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				true,
 				api.PassthroughPhaseSkipped,
 				api.ReasonVGPUOnlyCluster,
@@ -269,7 +310,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	if err := b.ensureServiceAccount(ctx); err != nil {
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -279,15 +320,15 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 		}, err
 	}
 
-	failOnInit := b.cfg.FailOnInitError
+	failOnInit := cfgFailOnInit
 	desiredDS := manifests.BuildPassthroughDaemonSet(manifests.PassthroughOptions{
 		Namespace:        b.cfg.Namespace,
 		DaemonSetName:    b.cfg.DaemonSetName,
 		PodLabelKey:      b.cfg.PodLabelKey,
 		PodLabelValue:    b.cfg.PodLabelValue,
-		Image:            b.cfg.Image,
-		RuntimeClassName: b.cfg.RuntimeClassName,
-		NodeSelector:     b.cfg.NodeSelector,
+		Image:            cfgImage,
+		RuntimeClassName: cfgRuntimeClass,
+		NodeSelector:     cfgNodeSelector,
 		FailOnInitError:  &failOnInit,
 	})
 
@@ -298,7 +339,7 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 			if getErr != nil {
 				return Result{
 					Status: b.status(
-						b.cfg.Image,
+						cfgImage,
 						false,
 						api.PassthroughPhaseFailed,
 						api.ReasonBootstrapError,
@@ -308,11 +349,11 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 				}, fmt.Errorf("get existing %s daemonset after AlreadyExists: %w", b.cfg.DaemonSetName, getErr)
 			}
 			// Unified handling: if MaaS-owned, track rollout to Ready; if unmanaged, report AlreadyPresent.
-			return b.evaluateExistingDaemonSet(ctx, cur)
+			return b.evaluateExistingDaemonSet(ctx, cur, cfgImage)
 		}
 		return Result{
 			Status: b.status(
-				b.cfg.Image,
+				cfgImage,
 				false,
 				api.PassthroughPhaseFailed,
 				api.ReasonBootstrapError,
@@ -325,11 +366,11 @@ func (b *Bootstrapper) Reconcile(ctx context.Context) (Result, error) {
 	b.markCreatedByThisRun()
 	_ = b.recordManagedDaemonSetUID(ctx, string(createdDS.UID))
 
-	return b.evaluateManagedRollout(ctx, createdDS)
+	return b.evaluateManagedRollout(ctx, createdDS, cfgImage)
 }
 
-func (b *Bootstrapper) evaluateExistingDaemonSet(ctx context.Context, ds *appsv1.DaemonSet) (Result, error) {
-	img := firstContainerImage(ds, b.cfg.Image)
+func (b *Bootstrapper) evaluateExistingDaemonSet(ctx context.Context, ds *appsv1.DaemonSet, fallbackImage string) (Result, error) {
+	img := firstContainerImage(ds, fallbackImage)
 	managed := manifests.IsManagedByMaas(ds)
 	desired := ds.Status.DesiredNumberScheduled
 	ready := ds.Status.NumberReady
@@ -338,7 +379,7 @@ func (b *Bootstrapper) evaluateExistingDaemonSet(ctx context.Context, ds *appsv1
 		if ds.UID != "" {
 			_ = b.recordManagedDaemonSetUID(ctx, string(ds.UID))
 		}
-		return b.evaluateManagedRollout(ctx, ds)
+		return b.evaluateManagedRollout(ctx, ds, fallbackImage)
 	}
 
 	// Pre-existing unmanaged DaemonSet: never overwrite or trigger unexpected restarts.
@@ -355,8 +396,8 @@ func (b *Bootstrapper) evaluateExistingDaemonSet(ctx context.Context, ds *appsv1
 	}, nil
 }
 
-func (b *Bootstrapper) evaluateManagedRollout(ctx context.Context, ds *appsv1.DaemonSet) (Result, error) {
-	img := firstContainerImage(ds, b.cfg.Image)
+func (b *Bootstrapper) evaluateManagedRollout(ctx context.Context, ds *appsv1.DaemonSet, fallbackImage string) (Result, error) {
+	img := firstContainerImage(ds, fallbackImage)
 	desired := ds.Status.DesiredNumberScheduled
 	ready := ds.Status.NumberReady
 

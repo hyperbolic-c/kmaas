@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/sangfor/maas/pkg/api"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -186,4 +187,63 @@ func FromUnstructured(u *unstructured.Unstructured) (*DeviceStackState, error) {
 		return nil, fmt.Errorf("unmarshal DeviceStackState: %w", err)
 	}
 	return &out, nil
+}
+
+// ToNodeDeviceStackStatus converts a DeviceStackState CRD into a storage-neutral NodeDeviceStackStatus
+// suitable for reporting to PostgreSQL or host framework status sinks.
+func (s *DeviceStackState) ToNodeDeviceStackStatus() api.NodeDeviceStackStatus {
+	if s == nil {
+		return api.NodeDeviceStackStatus{}
+	}
+	out := api.NodeDeviceStackStatus{
+		ClusterID:          s.Spec.ClusterID,
+		NodeName:           s.Spec.NodeName,
+		Phase:              string(s.Status.Phase),
+		ConfigHash:         s.Spec.ConfigHash,
+		ObservedGeneration: s.Status.ObservedGeneration,
+		ProfilesSummary:    s.Status.ProfilesSummary,
+		ComponentsSummary:  s.Status.ComponentsSummary,
+		Message:            s.Status.Message,
+	}
+	if out.NodeName == "" {
+		out.NodeName = s.Name
+	}
+	if s.Status.Hardware != nil {
+		hwCopy := *s.Status.Hardware
+		out.Hardware = &hwCopy
+	}
+	if len(s.Status.MatchedProfiles) > 0 {
+		out.MatchedProfiles = append([]string(nil), s.Status.MatchedProfiles...)
+	}
+	if len(s.Status.Components) > 0 {
+		out.Components = make([]api.DeviceStackComponentStatus, len(s.Status.Components))
+		for i, c := range s.Status.Components {
+			var trans *time.Time
+			if c.LastTransitionTime != nil {
+				t := c.LastTransitionTime.Time.UTC()
+				trans = &t
+			}
+			out.Components[i] = api.DeviceStackComponentStatus{
+				Name:               c.Name,
+				Profile:            c.Profile,
+				Kind:               c.Kind,
+				Namespace:          c.Namespace,
+				ResourceName:       c.ResourceName,
+				Image:              c.Image,
+				Phase:              string(c.Phase),
+				ManagedByMaas:      c.ManagedByMaas,
+				ReadyOnNode:        c.ReadyOnNode,
+				PodName:            c.PodName,
+				Reason:             c.Reason,
+				Message:            c.Message,
+				LastTransitionTime: trans,
+			}
+		}
+	}
+	if s.Status.LastReconcileTime != nil {
+		out.UpdatedAt = s.Status.LastReconcileTime.Time.UTC()
+	} else {
+		out.UpdatedAt = time.Now().UTC()
+	}
+	return out
 }

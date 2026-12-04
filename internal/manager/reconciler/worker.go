@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/sangfor/maas/pkg/api"
+	"github.com/sangfor/maas/pkg/deviceplugin"
+	"github.com/sangfor/maas/pkg/deviceplugin/state"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -29,6 +30,7 @@ type Worker struct {
 	reconciler *Reconciler
 	queue      workqueue.TypedRateLimitingInterface[string]
 	onStatus   StatusCallback
+	logger     deviceplugin.Logger
 	maxRetries int
 
 	notifyCh   chan api.SwitchStatus
@@ -48,6 +50,7 @@ func NewWorker(reconciler *Reconciler, onStatus StatusCallback) *Worker {
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 		),
 		onStatus:   onStatus,
+		logger:     deviceplugin.NewStdLogger("[maas-manager]"),
 		maxRetries: defaultMaxRetries,
 		notifyCh:   make(chan api.SwitchStatus, defaultNotifyQueueSize),
 		notifyDone: make(chan struct{}),
@@ -57,11 +60,88 @@ func NewWorker(reconciler *Reconciler, onStatus StatusCallback) *Worker {
 	}
 }
 
+// SetLogger configures a custom logger for worker diagnostic output.
+func (w *Worker) SetLogger(l deviceplugin.Logger) {
+	if l != nil {
+		w.logger = l
+	}
+}
+
 // SetMaxRetries overrides the transient error retry budget before marking a task Failed.
 func (w *Worker) SetMaxRetries(n int) {
 	if n > 0 {
 		w.maxRetries = n
 	}
+}
+
+// HydrateStatuses seeds the worker's in-memory status map from persisted state (e.g., PG)
+// on manager startup so previously completed tasks are not re-triggered by periodic pulls,
+// while interrupted non-terminal tasks can still be resumed when pulled.
+func (w *Worker) HydrateStatuses(statuses []api.SwitchStatus) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, st := range statuses {
+		if st.NodeName == "" {
+			continue
+		}
+		prev, ok := w.statuses[st.NodeName]
+		if state.ShouldAcceptSwitchStatus(prev, ok, st) {
+			w.statuses[st.NodeName] = st
+		}
+	}
+}
+
+// ApplyDesired reconciles a level-triggered desired switch task pulled from a persistent store (e.g., PG):
+//   - If the same TaskID already completed (terminal), it is skipped idempotently (accepted=false, err=nil).
+//   - If the same TaskID is already actively running in this worker, it is skipped (accepted=false, err=nil).
+//   - If the same TaskID was hydrated as non-terminal after a restart (not yet active in this process),
+//     it is re-enqueued so the switch resumes cleanly from Kubernetes node annotations.
+//   - If a different TaskID arrives while an active task is still running, ErrSwitchInProgress is returned.
+func (w *Worker) ApplyDesired(req api.SwitchRequest) (bool, api.SwitchStatus, error) {
+	if err := req.Validate(); err != nil {
+		return false, api.SwitchStatus{}, err
+	}
+
+	w.mu.Lock()
+	if prev, ok := w.statuses[req.NodeName]; ok {
+		if req.TaskID != "" && prev.TaskID == req.TaskID {
+			if prev.Phase.IsTerminal() {
+				w.mu.Unlock()
+				return false, prev, nil
+			}
+			if activeReq, hasActive := w.requests[req.NodeName]; hasActive && activeReq.TaskID == req.TaskID {
+				w.mu.Unlock()
+				return false, prev, nil
+			}
+			// Hydrated interrupted non-terminal task from a prior manager instance: resume it!
+			w.requests[req.NodeName] = req
+			w.mu.Unlock()
+			w.queue.Add(req.NodeName)
+			return true, prev, nil
+		}
+		if !prev.Phase.IsTerminal() {
+			if _, hasActive := w.requests[req.NodeName]; hasActive {
+				w.mu.Unlock()
+				return false, prev, fmt.Errorf("%w: %s (task=%s, phase=%s)", ErrSwitchInProgress, req.NodeName, prev.TaskID, prev.Phase)
+			}
+		}
+	}
+
+	initial := api.SwitchStatus{
+		TaskID:     req.TaskID,
+		ClusterID:  req.ClusterID,
+		NodeName:   req.NodeName,
+		TargetMode: req.TargetMode,
+		Phase:      api.PhasePending,
+		Message:    "switch request queued for reconciliation",
+		UpdatedAt:  time.Now().UTC(),
+	}
+	w.requests[req.NodeName] = req
+	w.statuses[req.NodeName] = initial
+	w.mu.Unlock()
+
+	w.queue.Add(req.NodeName)
+	return true, initial, nil
 }
 
 // Enqueue records the desired switch request for req.NodeName and schedules reconciliation.
@@ -167,13 +247,13 @@ func (w *Worker) processNextItem(ctx context.Context) bool {
 	if err != nil {
 		retries := w.queue.NumRequeues(nodeName)
 		if retries < w.maxRetries {
-			log.Printf("[maas-manager] transient reconcile error for node %q (attempt %d/%d): %v",
+			w.logger.Warnf("transient reconcile error for node %q (attempt %d/%d): %v",
 				nodeName, retries+1, w.maxRetries, err)
 			w.queue.AddRateLimited(nodeName)
 			return true
 		}
 
-		log.Printf("[maas-manager] reconcile retries exhausted for node %q: %v", nodeName, err)
+		w.logger.Errorf("reconcile retries exhausted for node %q: %v", nodeName, err)
 		failed := res.Status
 		if failed.NodeName == "" {
 			failed = api.SwitchStatus{
@@ -210,6 +290,9 @@ func (w *Worker) recordAndNotify(st api.SwitchStatus) {
 	w.mu.Lock()
 	prev, hadPrev := w.statuses[st.NodeName]
 	w.statuses[st.NodeName] = st
+	if st.Phase.IsTerminal() {
+		delete(w.requests, st.NodeName)
+	}
 	w.mu.Unlock()
 
 	if w.onStatus == nil {
@@ -219,7 +302,7 @@ func (w *Worker) recordAndNotify(st api.SwitchStatus) {
 		select {
 		case w.notifyCh <- st:
 		default:
-			log.Printf("[maas-manager] status callback queue full; dropping intermediate update for %q (%s)", st.NodeName, st.Phase)
+			w.logger.Warnf("status callback queue full; dropping intermediate update for %q (%s)", st.NodeName, st.Phase)
 		}
 	}
 }

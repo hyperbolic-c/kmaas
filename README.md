@@ -21,6 +21,49 @@
   - `postStart` 使用同文件系统临时拷贝 + 原子 `mv -f` 替换 `/usr/local/vgpu/*`（避免原地 `cp -f` 截断覆写导致运行中 vLLM `SIGBUS`）；
   - 支持 `rolling`（默认，`RollingUpdate` + `maxUnavailable=1` 逐节点平滑滚更，不触碰运行中业务 Pod）与 `on-delete-idle`（`OnDelete` 模式，优先升级空闲节点，繁忙 vLLM 节点延迟至业务结束后自动升级）。
 
+## 可插拔模块化架构（接入现有框架指南）
+
+除独立运行外，本项目已将控制面、算力面与节点采集能力全部抽象为**零 ORM/Web 框架强依赖**的可插拔 Go SDK（`pkg/deviceplugin/...`），原生适配**“管理集群 `controller` 写 PG，算力集群 `manager` 跨集群周期拉取 PG 配置、本地生效并上报观测态”**的框架通信机制：
+
+| 模块包 | 适用组件 | 核心端口接口（Ports） | 说明 |
+|---|---|---|---|
+| `pkg/deviceplugin/controller` | 管理集群 `maas-controller` | `DesiredStateStore` / `ObservedStateStore` / 可选 `PushNotifier` | 统一校验并写入 `ClusterDesiredState`（直通引导、异构设备栈 Profile、插件升级、节点 vGPU 切换），查询与防乱序记录观测态 |
+| `pkg/deviceplugin/manager` | 算力集群 `maas-manager` | `DesiredStateSource` / `ObservedStateSink` / 可选 `StateHydrator` | 单一 `ManagerModule` 统一管理 4 个可按需开关的子特性（`FeatureToggles`）、共享 InformerFactory、周期 Pull `SyncLoop`（含 `Revision` 短路与 `TaskID` 幂等去重）、非阻塞合并上报器及进程内 `IngestHardwareReport()` |
+| `pkg/deviceplugin/agent` | 算力节点 `maas-agent` | `HardwareCollector` / 可选 `HardwareReportSink` | 支持宿主现有心跳循环按需调用 `Collect(ctx)`，也支持独立周期上报 `Start(ctx)` |
+| `pkg/deviceplugin/state` | 公共领域守卫 | `ShouldAcceptSwitchStatus` / `ShouldAcceptBootstrapStatus` / `ShouldAcceptUpgradeStatus` | 供内存/PG/宿主自定义 DAO 复用的防乱序与防状态回退纯函数 |
+| `pkg/deviceplugin/adapter/sqlstore` | PG 参考适配器 | 纯标准库 `database/sql`（无第三方驱动绑定） | 配套参考建表 DDL 见 [`deploy/sql/device_plugin_schema.sql`](deploy/sql/device_plugin_schema.sql) |
+| `pkg/deviceplugin/adapter/memstore` | 内存参考适配器 | 同时实现 Controller 与 Manager 两端端口 | 用于单测、Pull-Sync 端到端集成测试与本地开发 |
+| `pkg/deviceplugin/adapter/httpbridge` | HTTP 桥接适配器 | `ControllerHandler` / `ManagerHandler` / `HTTPPullClient` / `AgentHTTPSink` | 支持将路由直接挂载到宿主 `http.ServeMux`，并兼容旧 HTTP Push/Callback 及 HTTPS Pull 模式 |
+
+### 宿主框架快速嵌入示例
+
+```go
+// 1. 宿主 maas-controller（将期望态写入 PG，读取观测态）
+dpCtrl, _ := dpcontroller.NewModule(dpcontroller.Options{
+    DesiredStore:  hostPGStore, // 或使用 sqlstore.New(db)
+    ObservedStore: hostPGStore,
+})
+_, _ = dpCtrl.SubmitNodeGPUModeSwitch(ctx, clusterID, req)
+
+// 2. 宿主 maas-manager（跨集群周期拉取 PG 配置并上报状态，可按需开启子特性）
+dpMgr, _ := dpmanager.NewModule(dpmanager.Options{
+    ClusterID:     clusterID,
+    KubeClient:    hostKubeClient,
+    DynamicClient: hostDynamicClient, // 可选；nil 时自动降级为仅上报 PG，不写 CRD
+    DesiredSource: hostPGPullAdapter,
+    ObservedSink:  hostPGReportAdapter,
+    SyncInterval:  10 * time.Second,
+    Features:      dpmanager.AllFeatures(),
+})
+go dpMgr.Start(ctx)
+// 宿主现有 agent 通道收到节点硬件信息后进程内直接注入：
+_ = dpMgr.IngestHardwareReport(ctx, hwReport)
+
+// 3. 宿主 maas-agent（按需采集宿主机架构与加速卡信息）
+dpAgent, _ := dpagent.NewModule(dpagent.Options{ClusterID: clusterID, NodeName: nodeName})
+hwReport, _ := dpAgent.Collect(ctx)
+```
+
 ## 快速运行与验证
 
 ```bash
