@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 780" width="1280" height="780" role="img" aria-label="异构 Device Plugin 安装、热更新与卸载调和流程图">
+  <defs>
+    <style>
+      .title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 21px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; fill: #475569; }
+      .step-num { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 700; fill: #FFFFFF; }
+      .box-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .box-text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11.5px; fill: #334155; }
+      .box-sub { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; fill: #64748B; }
+      .branch-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; font-weight: 700; }
+      .edge-label { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 600; fill: #334155; }
+    </style>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="780" fill="#F8FAFC"/>
+
+  <!-- Header -->
+  <text x="40" y="42" class="title">异构 Device Plugin 自动安装、热更新与卸载调和流程</text>
+  <text x="40" y="64" class="subtitle">硬件感知 → 配置热加载 → (架构 × 厂商 × 模式) 三维匹配 → 安全安装 / 模式避让 / 孤儿卸载 → 观测态闭环</text>
+
+  <!-- ==================== ROW 1: INPUTS ==================== -->
+  <!-- Step 1: Hardware Discovery -->
+  <rect x="40" y="92" width="360" height="106" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5" filter="url(#shadow)"/>
+  <circle cx="64" cy="116" r="12" fill="#D97706"/>
+  <text x="64" y="120" text-anchor="middle" class="step-num">1</text>
+  <text x="86" y="121" class="box-title">节点硬件发现与上报</text>
+  <text x="58" y="143" class="box-text">· 识别 CPU 架构（x86 / arm / c86）与 PCIe 加速卡</text>
+  <text x="58" y="161" class="box-text">· 执行可插拔 DeviceProbe 补充新厂商卡型与驱动</text>
+  <text x="58" y="179" class="box-sub">· 按 ReportSeq + NodeUID 去重，过滤过期乱序上报</text>
+
+  <!-- Step 2: Config Loading -->
+  <rect x="460" y="92" width="360" height="106" rx="12" fill="#EFF6FF" stroke="#3B82F6" stroke-width="1.5" filter="url(#shadow)"/>
+  <circle cx="484" cy="116" r="12" fill="#2563EB"/>
+  <text x="484" y="120" text-anchor="middle" class="step-num">2</text>
+  <text x="506" y="121" class="box-title">期望画像配置同步与热加载</text>
+  <text x="478" y="143" class="box-text">· 周期拉取 DeviceStackConfig 同步本地 ConfigMap</text>
+  <text x="478" y="161" class="box-text">· Informer 监听变更自动触发全集群节点重调和</text>
+  <text x="478" y="179" class="box-sub">· 严格校验（保留名/命名空间/冲突），坏配置自动回退 LKG</text>
+
+  <!-- Step 3: 3D Matching & Node Labeling -->
+  <rect x="880" y="92" width="360" height="106" rx="12" fill="#F0FDF4" stroke="#10B981" stroke-width="1.5" filter="url(#shadow)"/>
+  <circle cx="904" cy="116" r="12" fill="#059669"/>
+  <text x="904" y="120" text-anchor="middle" class="step-num">3</text>
+  <text x="926" y="121" class="box-title">三维匹配与节点自动打标</text>
+  <text x="898" y="143" class="box-text">· 按 (Arch × Vendor × NodeMode) 匹配目标 Profile</text>
+  <text x="898" y="161" class="box-text">· 幂等同步节点标签：arch / accelerator / profile-*</text>
+  <text x="898" y="179" class="box-sub">· 节点删除或重建（UID 变更）时自动清理历史状态</text>
+
+  <!-- Arrows Row 1 -->
+  <line x1="400" y1="145" x2="458" y2="145" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-dark)"/>
+  <line x1="820" y1="145" x2="878" y2="145" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-dark)"/>
+
+  <!-- ==================== ROW 2: DECISION HUB ==================== -->
+  <path d="M 1060 198 L 1060 232 L 640 232 L 640 256" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-dark)"/>
+
+  <rect x="430" y="258" width="420" height="62" rx="31" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8" filter="url(#shadow)"/>
+  <circle cx="464" cy="289" r="12" fill="#0F172A"/>
+  <text x="464" y="293" text-anchor="middle" class="step-num">4</text>
+  <text x="652" y="284" text-anchor="middle" class="box-title">组件级声明式决策路由（按组件逐项评估）</text>
+  <text x="652" y="304" text-anchor="middle" class="box-sub">校验节点模式、外部冲突、组件启停状态与模板安装器类型</text>
+
+  <!-- Branch Lines from Hub to 4 Paths -->
+  <path d="M 480 320 L 480 348 L 185 348 L 185 376" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-green)"/>
+  <path d="M 590 320 L 590 348 L 485 348 L 485 376" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrow-amber)"/>
+  <path d="M 690 320 L 690 348 L 785 348 L 785 376" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <path d="M 800 320 L 800 348 L 1090 348 L 1090 376" fill="none" stroke="#DC2626" stroke-width="1.8" marker-end="url(#arrow-red)"/>
+
+  <!-- ==================== ROW 3: 4 RECONCILE PATHS ==================== -->
+  <!-- Path A: Standard / Template Install & Rolling Update -->
+  <rect x="40" y="378" width="290" height="206" rx="12" fill="#FFFFFF" stroke="#10B981" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="40" y="378" width="290" height="32" rx="12" fill="#ECFDF5"/>
+  <text x="185" y="399" text-anchor="middle" class="branch-title" fill="#047857">分支 A · 正常安装与配置滚更</text>
+  <text x="56" y="432" class="box-text">1. 路由安装器（ComponentInstaller）：</text>
+  <text x="66" y="450" class="box-sub">· 自定义模板 → 调用注册的扩展安装器</text>
+  <text x="66" y="468" class="box-sub">· 默认模板 → 渲染最小权限 SA/RBAC/DS</text>
+  <text x="56" y="490" class="box-text">2. 自动附加模式亲和性守卫：</text>
+  <text x="66" y="508" class="box-sub">· 直通 DS 排除 [switching, vgpu, vnpu]</text>
+  <text x="66" y="526" class="box-sub">· 虚拟化 DS 精准绑定目标模式标签</text>
+  <text x="56" y="548" class="box-text">3. 变更检测与验收：</text>
+  <text x="66" y="566" class="box-sub">· ConfigHash 比对防抖 · Pod Ready + 资源&gt;0</text>
+
+  <!-- Path B: Mode-Aware Avoidance -->
+  <rect x="346" y="378" width="280" height="206" rx="12" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="346" y="378" width="280" height="32" rx="12" fill="#FFFBEB"/>
+  <text x="486" y="399" text-anchor="middle" class="branch-title" fill="#B45309">分支 B · 模式感知优雅避让</text>
+  <text x="362" y="432" class="box-text">触发条件：</text>
+  <text x="362" y="450" class="box-sub">· 节点模式标签为 switching / vgpu / vnpu</text>
+  <text x="362" y="468" class="box-sub">· 且当前待调和组件属于直通模式</text>
+  <text x="362" y="494" class="box-text">执行动作：</text>
+  <text x="362" y="512" class="box-sub">· 跳过直通插件创建与状态强校验</text>
+  <text x="362" y="530" class="box-sub">· 标记 Skipped (NodeInVirtualizedMode)</text>
+  <text x="362" y="554" class="box-text">架构收益：</text>
+  <text x="362" y="572" class="box-sub">· 彻底消除安装引擎与切换驱动互搏</text>
+
+  <!-- Path C: External / Existing Conflict Guard -->
+  <rect x="642" y="378" width="286" height="206" rx="12" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="642" y="378" width="286" height="32" rx="12" fill="#EFF6FF"/>
+  <text x="785" y="399" text-anchor="middle" class="branch-title" fill="#1D4ED8">分支 C · 存量与外置插件守卫</text>
+  <text x="658" y="432" class="box-text">保护场景：</text>
+  <text x="658" y="450" class="box-sub">· 集群已存在用户自建或 GPU Operator 插件</text>
+  <text x="658" y="468" class="box-sub">· 已持久化 delete-daemonset 主动卸载意图</text>
+  <text x="658" y="486" class="box-sub">· 集群关闭自动直通引导开关</text>
+  <text x="658" y="512" class="box-text">执行动作：</text>
+  <text x="658" y="530" class="box-sub">· 绝不覆写存量配置，仅只读观测状态</text>
+  <text x="658" y="548" class="box-sub">· 串行锁防止与卸载策略产生竞态重建</text>
+  <text x="658" y="566" class="box-sub">· 标记 AlreadyPresent / Skipped</text>
+
+  <!-- Path D: Uninstall & Orphan GC -->
+  <rect x="944" y="378" width="296" height="206" rx="12" fill="#FFFFFF" stroke="#EF4444" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="944" y="378" width="296" height="32" rx="12" fill="#FEF2F2"/>
+  <text x="1092" y="399" text-anchor="middle" class="branch-title" fill="#B91C1C">分支 D · 声明式卸载与孤儿清理</text>
+  <text x="960" y="432" class="box-text">1. 配置级卸载（enabled: false / 删除）：</text>
+  <text x="970" y="450" class="box-sub">· 自动识别由本引擎托管的孤儿 DaemonSet</text>
+  <text x="970" y="468" class="box-sub">· 幂等删除，绝不误删外部/受保护插件</text>
+  <text x="960" y="494" class="box-text">2. 节点硬件摘除 / 标签收敛：</text>
+  <text x="970" y="512" class="box-sub">· 自动移除失效的 profile-* 节点标签</text>
+  <text x="970" y="530" class="box-sub">· DaemonSet Pod 自动从该节点优雅退场</text>
+  <text x="960" y="554" class="box-text">3. 零中断升级卸载（on-delete-idle）：</text>
+  <text x="970" y="572" class="box-sub">· 仅在无业务占用节点重建旧插件 Pod</text>
+
+  <!-- ==================== ROW 4: STATUS CONVERGENCE ==================== -->
+  <path d="M 185 584 L 185 616 L 640 616 L 640 644" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-dark)"/>
+  <path d="M 486 584 L 486 616 L 640 616" fill="none" stroke="#475569" stroke-width="1.6"/>
+  <path d="M 785 584 L 785 616 L 640 616" fill="none" stroke="#475569" stroke-width="1.6"/>
+  <path d="M 1092 584 L 1092 616 L 640 616" fill="none" stroke="#475569" stroke-width="1.6"/>
+
+  <rect x="140" y="646" width="1000" height="104" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.8" filter="url(#shadow)"/>
+  <circle cx="170" cy="674" r="12" fill="#0D9488"/>
+  <text x="170" y="678" text-anchor="middle" class="step-num">5</text>
+  <text x="192" y="679" class="box-title">状态聚合、异步重试与双通道观测闭环</text>
+  <text x="166" y="703" class="box-text">· 算力集群内：幂等更新 DeviceStackState CRD（含 Spec/Status 分离与 Node OwnerReference 级联清理；未装 CRD 自动降级）</text>
+  <text x="166" y="723" class="box-text">· 管理集群侧：通过 CoalescingReporter 异步合并上报 NodeDeviceStackStatus 至 PG，控制面无需跨集群直连 K8s 即可全局可观测</text>
+  <text x="166" y="741" class="box-sub">· 若存在未就绪组件（Installing / Degraded），按 RequeueInterval 限速重入队列持续收敛，直至全部 Ready</text>
+</svg>

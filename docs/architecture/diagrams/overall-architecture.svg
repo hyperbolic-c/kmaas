@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" width="1280" height="860" role="img" aria-label="Device Plugin 调和安装、卸载与模式切换整体架构图">
+  <defs>
+    <style>
+      .title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 22px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; fill: #475569; }
+      .zone-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 14px; font-weight: 700; fill: #1E293B; }
+      .zone-badge { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 600; fill: #FFFFFF; }
+      .box-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .box-text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11.5px; fill: #334155; }
+      .box-sub { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; fill: #64748B; }
+      .slot-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; font-weight: 700; fill: #6D28D9; }
+      .slot-text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; fill: #4C1D95; }
+      .edge-label { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 600; fill: #334155; }
+    </style>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="860" fill="#F8FAFC"/>
+
+  <!-- Header -->
+  <text x="40" y="42" class="title">异构 Device Plugin 声明式调和与模式切换整体架构</text>
+  <text x="40" y="64" class="subtitle">声明式期望态驱动 · 跨集群拉取同步 · 安装/卸载/切换/升级统一调和 · 四级可插拔扩展体系</text>
+
+  <!-- ==================== ZONE 1: CONTROL & STATE PLANE ==================== -->
+  <rect x="32" y="84" width="1216" height="148" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+  <rect x="48" y="96" width="156" height="24" rx="12" fill="#2563EB"/>
+  <text x="126" y="112" text-anchor="middle" class="zone-badge">管理面 · 声明式配置中心</text>
+  <text x="216" y="113" class="zone-title">期望态持久化与全局观测聚合（存储无关端口抽象，默认适配 PostgreSQL）</text>
+
+  <!-- Box 1.1: Control Plane Module -->
+  <rect x="52" y="132" width="330" height="84" rx="10" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="70" y="155" class="box-title">期望态编排与校验层</text>
+  <text x="70" y="175" class="box-text">· 声明式期望校验（画像 / 升级 / 切换任务）</text>
+  <text x="70" y="193" class="box-text">· 分配全局 TaskID 与内容版本号 Revision</text>
+  <text x="70" y="209" class="box-sub">· 纯函数防乱序守卫 · 可插拔自定义配置校验器</text>
+
+  <!-- Box 1.2: Desired State Store -->
+  <rect x="430" y="132" width="380" height="84" rx="10" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="448" y="155" class="box-title">期望态存储（Desired State · PG）</text>
+  <text x="448" y="175" class="box-text">· 集群期望：直通引导 / 设备栈 Profile / 升级策略</text>
+  <text x="448" y="193" class="box-text">· 切换任务：(Node, Vendor, Mode, TaskID, Config)</text>
+  <text x="448" y="209" class="box-sub">· 通用扩展槽 Extensions (JSONB)：新插件零改表透传</text>
+
+  <!-- Box 1.3: Observed State Store -->
+  <rect x="850" y="132" width="378" height="84" rx="10" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="868" y="155" class="box-title">观测态存储（Observed State · PG）</text>
+  <text x="868" y="175" class="box-text">· 集群状态：直通插件引导状态 / 零中断升级进度</text>
+  <text x="868" y="193" class="box-text">· 节点状态：模式切换结果 / 异构硬件与组件就绪态</text>
+  <text x="868" y="209" class="box-sub">· 防状态回退（单调序列号 / 终态锁 / 时间戳守卫）</text>
+
+  <!-- Arrows inside Zone 1 -->
+  <line x1="382" y1="164" x2="428" y2="164" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="850" y1="184" x2="384" y2="184" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#arrow-teal)"/>
+
+  <!-- ==================== CROSS-CLUSTER SYNC ARROWS ==================== -->
+  <line x1="590" y1="216" x2="590" y2="274" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <rect x="445" y="236" width="290" height="22" rx="11" fill="#DBEAFE" stroke="#93C5FD" stroke-width="1"/>
+  <text x="590" y="251" text-anchor="middle" class="edge-label">跨集群周期拉取 DesiredState（Revision 短路）</text>
+
+  <line x1="1040" y1="276" x2="1040" y2="218" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+  <rect x="870" y="236" width="340" height="22" rx="11" fill="#CCFBF1" stroke="#5EEAD4" stroke-width="1"/>
+  <text x="1040" y="251" text-anchor="middle" class="edge-label">异步合并上报 ObservedState（退避重试 + 停机 Flush）</text>
+
+  <!-- ==================== ZONE 2: COMPUTE CLUSTER RECONCILIATION ENGINE ==================== -->
+  <rect x="32" y="276" width="1216" height="332" rx="14" fill="#F0FDF4" stroke="#86EFAC" stroke-width="1.5"/>
+  <rect x="48" y="288" width="174" height="24" rx="12" fill="#059669"/>
+  <text x="135" y="304" text-anchor="middle" class="zone-badge">算力集群 · 可插拔调和引擎</text>
+  <text x="234" y="305" class="zone-title">Device Plugin 统一调和宿主（按特性启停 · 共享 Informer 与并发协调锁）</text>
+
+  <!-- Top Strip: SyncLoop & Reporter -->
+  <rect x="52" y="324" width="560" height="58" rx="9" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="70" y="346" class="box-title">拉取同步与重启恢复（SyncLoop + 顶层 Hydrate）</text>
+  <text x="70" y="366" class="box-text">周期拉取或宿主注入 · 启动恢复历史终态防重跑 · 断网降级不中断本地调和</text>
+
+  <rect x="632" y="324" width="596" height="58" rx="9" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="650" y="346" class="box-title">非阻塞合并上报器（CoalescingReporter + StatusEmitter）</text>
+  <text x="650" y="366" class="box-text">按实体 Key 合并最新快照 · 不阻塞调和队列 · 退避重试 + 停机 Flush 防丢失</text>
+
+  <!-- 4 Core Reconcilers -->
+  <!-- Card 1: DeviceStack -->
+  <rect x="52" y="398" width="282" height="114" rx="10" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="68" y="420" class="box-title">1. 异构设备栈调和（DeviceStack）</text>
+  <text x="68" y="440" class="box-text">· 三维匹配：(架构 × 厂商 × 设备模式)</text>
+  <text x="68" y="458" class="box-text">· 自动节点打标、幂等安装与孤儿 GC 卸载</text>
+  <text x="68" y="476" class="box-text">· 模式感知避让：虚拟化态跳过直通防互搏</text>
+  <text x="68" y="494" class="box-sub">· ConfigMap 热加载 + 坏配置自动回退</text>
+
+  <!-- Card 2: PassthroughBootstrap -->
+  <rect x="350" y="398" width="272" height="114" rx="10" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="366" y="420" class="box-title">2. 默认直通安全引导（Bootstrap）</text>
+  <text x="366" y="440" class="box-text">· 新集群首次部署自动安装默认直通插件</text>
+  <text x="366" y="458" class="box-text">· 冲突守卫：存量/GPU Operator 绝不覆写</text>
+  <text x="366" y="476" class="box-text">· 识别纯 vGPU 集群与删除意图，防回弹</text>
+  <text x="366" y="494" class="box-sub">· 校验节点扩展资源 &gt; 0 方标记 Ready</text>
+
+  <!-- Card 3: ModeSwitchEngine -->
+  <rect x="638" y="398" width="302" height="114" rx="10" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.8" filter="url(#shadow)"/>
+  <text x="654" y="420" class="box-title">3. 通用安全切换引擎（SwitchEngine）</text>
+  <text x="654" y="440" class="box-text">· 厂商无关 8 步安全状态机（全厂商复用）</text>
+  <text x="654" y="458" class="box-text">· 先 Cordon 后检占用（防 TOCTOU + 自动回滚）</text>
+  <text x="654" y="476" class="box-text">· 旧插件退出轮询 → 新插件安装 → 资源验收</text>
+  <text x="654" y="494" class="box-sub">· 超时保护 · 中断续跑 · TaskID 幂等去重</text>
+
+  <!-- Card 4: PluginUpgrader -->
+  <rect x="956" y="398" width="272" height="114" rx="10" fill="#FFFFFF" stroke="#10B981" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="972" y="420" class="box-title">4. 零中断插件升级（Upgrader）</text>
+  <text x="972" y="440" class="box-text">· 仅升级已安装插件，绝不误装纯直通集群</text>
+  <text x="972" y="458" class="box-text">· 原子替换动态库文件，推理业务零 SIGBUS</text>
+  <text x="972" y="476" class="box-text">· 支持 rolling / on-delete-idle 策略</text>
+  <text x="972" y="494" class="box-sub">· 繁忙推理节点自动延后至空闲后滚更</text>
+
+  <!-- Extension Slots Band inside Zone 2 -->
+  <rect x="52" y="528" width="1176" height="66" rx="10" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5" stroke-dasharray="6,3"/>
+  <text x="70" y="548" class="slot-title">可插拔扩展插槽（Plug-in Extension Points · 适配新厂商 / 新型号 / 新安装与切换机制零侵入主干）</text>
+
+  <rect x="70" y="556" width="268" height="30" rx="6" fill="#FFFFFF" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="204" y="575" text-anchor="middle" class="slot-text">ComponentInstaller（自定义模板/Helm）</text>
+
+  <rect x="356" y="556" width="290" height="30" rx="6" fill="#FFFFFF" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="501" y="575" text-anchor="middle" class="slot-text">ModeSwitchDriver（vGPU / vNPU / vDCU）</text>
+
+  <rect x="664" y="556" width="266" height="30" rx="6" fill="#FFFFFF" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="797" y="575" text-anchor="middle" class="slot-text">Plugin Registry（独立插件 + 扩展路由）</text>
+
+  <rect x="948" y="556" width="262" height="30" rx="6" fill="#FFFFFF" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="1079" y="575" text-anchor="middle" class="slot-text">OccupancyChecker（多厂商占用检测）</text>
+
+  <!-- ==================== ZONE 3: NODE AGENT & K8S CLUSTER ==================== -->
+  <!-- Bottom-Left: Node Hardware Discovery -->
+  <rect x="32" y="644" width="430" height="188" rx="14" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+  <rect x="48" y="656" width="146" height="24" rx="12" fill="#D97706"/>
+  <text x="121" y="672" text-anchor="middle" class="zone-badge">算力节点 · 硬件感知层</text>
+  <text x="206" y="673" class="zone-title">轻量无侵入硬件发现（Agent）</text>
+
+  <rect x="52" y="692" width="390" height="62" rx="9" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="68" y="714" class="box-title">基础只读采集器（CPU 架构 + PCIe 拓扑 + /dev）</text>
+  <text x="68" y="734" class="box-text">区分 x86 / arm / c86 · PCI Class 精准过滤防误判</text>
+
+  <rect x="52" y="764" width="390" height="54" rx="9" fill="#F5F3FF" stroke="#A78BFA" stroke-width="1.2" stroke-dasharray="5,3"/>
+  <text x="68" y="786" class="slot-title">扩展插槽：DeviceProbe（可插拔探测与型号富化）</text>
+  <text x="68" y="804" class="slot-text">按需注册新芯片 PCI 规则或厂商 CLI 补充驱动与卡型</text>
+
+  <!-- Arrow from Node Agent up to Compute Engine -->
+  <path d="M 192 644 L 192 608" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+  <rect x="50" y="614" width="286" height="22" rx="11" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
+  <text x="193" y="629" text-anchor="middle" class="edge-label">硬件上报（进程内直调或独立通道 → 扇出插件）</text>
+
+  <!-- Bottom-Right: Kubernetes Cluster Runtime -->
+  <rect x="486" y="644" width="762" height="188" rx="14" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.5"/>
+  <rect x="502" y="656" width="166" height="24" rx="12" fill="#334155"/>
+  <text x="585" y="672" text-anchor="middle" class="zone-badge">Kubernetes 集群运行时</text>
+  <text x="680" y="673" class="zone-title">声明式落地对象与异构算力插件工作负载</text>
+
+  <!-- 3 K8s boxes -->
+  <rect x="506" y="692" width="226" height="126" rx="9" fill="#FFFFFF" stroke="#64748B" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="522" y="715" class="box-title">节点标签与状态观测</text>
+  <text x="522" y="737" class="box-text">· 架构 / 厂商 / 画像标签</text>
+  <text x="522" y="756" class="box-text">· 按厂商隔离的模式标签</text>
+  <text x="522" y="774" class="box-sub">  gpu-mode / device-mode-*</text>
+  <text x="522" y="794" class="box-text">· DeviceStackState CRD</text>
+  <text x="522" y="810" class="box-sub">  (无 CRD 集群自动降级)</text>
+
+  <rect x="748" y="692" width="234" height="126" rx="9" fill="#FFFFFF" stroke="#64748B" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="764" y="715" class="box-title">直通模式 Device Plugins</text>
+  <text x="764" y="737" class="box-text">· NVIDIA / 昇腾 / 海光 DCU</text>
+  <text x="764" y="756" class="box-text">· 昆仑芯 / 天数智芯 / 沐曦</text>
+  <text x="764" y="775" class="box-text">· 内置模式排除亲和性：</text>
+  <text x="764" y="793" class="box-sub">  NotIn [switching, vgpu, vnpu]</text>
+  <text x="764" y="810" class="box-sub">· 支持 node-scoped 精准摘除</text>
+
+  <rect x="998" y="692" width="230" height="126" rx="9" fill="#FFFFFF" stroke="#64748B" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="1014" y="715" class="box-title">虚拟化插件与配置栈</text>
+  <text x="1014" y="737" class="box-text">· Volcano vGPU 插件栈</text>
+  <text x="1014" y="756" class="box-text">· 昇腾 vNPU / 新厂商虚拟化栈</text>
+  <text x="1014" y="775" class="box-text">· 节点级切分配置 ConfigMap</text>
+  <text x="1014" y="793" class="box-sub">· 节点上报扩展资源：</text>
+  <text x="1014" y="810" class="box-sub">  vgpu-number / npu-core</text>
+
+  <!-- Bidirectional Reconcile Arrow between Engine and K8s -->
+  <line x1="866" y1="608" x2="866" y2="642" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)" marker-start="url(#arrow-slate)"/>
+  <rect x="656" y="614" width="420" height="22" rx="11" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1"/>
+  <text x="866" y="629" text-anchor="middle" class="edge-label">声明式调和（DaemonSet / ConfigMap / Node / RBAC / Informer Watch）</text>
+</svg>

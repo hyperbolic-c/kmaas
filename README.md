@@ -2,6 +2,8 @@
 
 用于跨集群管理 Kubernetes 异构算力硬件栈自动安装（支持 `x86-nvidia`、`arm-ascend`、`arm-iluvatar`、`c86-hygon`、`c86-kunlunxin`、`c86-iluvatar`、`c86-metax`）以及 NVIDIA GPU 节点从 **GPU 直通模式**（`nvidia-device-plugin-daemonset`）安全切换到 **Volcano vGPU 模式**（`volcano-device-plugin`）的 Go 组件集。
 
+> 📐 **架构设计方案**：完整的声明式 Device Plugin 安装/卸载/升级/模式切换架构设计及 SVG 架构图与流程图，请参见 [异构算力 Device Plugin 声明式调和与模式切换架构设计方案](docs/architecture/device-plugin-reconciliation-architecture.md)。
+
 ## 架构概览
 
 - **`maas-controller`**（管理集群）：管理算力集群注册表、接收切换/升级请求并下发给目标集群的 `maas-manager`，接收异步回调并聚合节点与集群状态。

@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 540" width="1280" height="540" role="img" aria-label="面向新型号与新厂商的四级可插拔扩展体系">
+  <defs>
+    <style>
+      .title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 21px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; fill: #475569; }
+      .lv-badge { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #FFFFFF; }
+      .card-title { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .card-tag { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 700; }
+      .card-text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11.5px; fill: #334155; }
+      .card-sub { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; fill: #64748B; }
+      .foot { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; font-weight: 600; fill: #1E293B; }
+    </style>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="540" fill="#F8FAFC"/>
+
+  <!-- Header -->
+  <text x="40" y="42" class="title">面向新型号与新厂商的四级渐进式扩展体系</text>
+  <text x="40" y="64" class="subtitle">按业务复杂度逐级扩展：80% 常规适配零代码配置完成，复杂安装与虚拟化切换按接口单点插拔，核心调和主干与存储零修改</text>
+
+  <!-- Level 1 -->
+  <rect x="36" y="96" width="286" height="346" rx="14" fill="#FFFFFF" stroke="#10B981" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="36" y="96" width="286" height="44" rx="14" fill="#059669"/>
+  <text x="179" y="123" text-anchor="middle" class="lv-badge">L1 · 声明式配置级扩展</text>
+  <rect x="54" y="154" width="122" height="24" rx="12" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="115" y="170" text-anchor="middle" class="card-tag" fill="#047857">代码改动：0 行</text>
+  <text x="54" y="202" class="card-title">适用场景</text>
+  <text x="54" y="222" class="card-text">· 已有厂商新卡型 / 新镜像升级</text>
+  <text x="54" y="240" class="card-text">· 标准 DaemonSet 形态插件接入</text>
+  <text x="54" y="258" class="card-text">· 调整挂载路径、环境变量、容忍度</text>
+  <text x="54" y="290" class="card-title">接入方式</text>
+  <text x="54" y="310" class="card-text">· 在 PG / ConfigMap 新增或修改</text>
+  <text x="54" y="328" class="card-text">  (Arch × Vendor × Mode) Profile</text>
+  <text x="54" y="346" class="card-text">· Informer 热加载自动生效</text>
+  <text x="54" y="382" class="card-title">典型案例</text>
+  <text x="54" y="402" class="card-sub">· 升级昇腾/海光/沐曦/天数插件版本</text>
+  <text x="54" y="420" class="card-sub">· 新增 arm-metax / c86-nvidia 组合</text>
+
+  <line x1="322" y1="268" x2="352" y2="268" stroke="#64748B" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Level 2 -->
+  <rect x="354" y="96" width="286" height="346" rx="14" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="354" y="96" width="286" height="44" rx="14" fill="#D97706"/>
+  <text x="497" y="123" text-anchor="middle" class="lv-badge">L2 · 节点硬件探测扩展</text>
+  <rect x="372" y="154" width="154" height="24" rx="12" fill="#FFFBEB" stroke="#FCD34D"/>
+  <text x="449" y="170" text-anchor="middle" class="card-tag" fill="#B45309">实现 1 个 DeviceProbe</text>
+  <text x="372" y="202" class="card-title">适用场景</text>
+  <text x="372" y="222" class="card-text">· 全新国产芯片（未内置 PCI ID）</text>
+  <text x="372" y="240" class="card-text">· 需区分细粒度卡型（如 910B/310P）</text>
+  <text x="372" y="258" class="card-text">· 采集驱动版本、显存、拓扑等元数据</text>
+  <text x="372" y="290" class="card-title">接入方式</text>
+  <text x="372" y="310" class="card-text">· 实现 DeviceProbe.Probe(ctx, env)</text>
+  <text x="372" y="328" class="card-text">· 注册至 Agent ExtraProbes 列表</text>
+  <text x="372" y="346" class="card-text">· 自动与基础 PCI 扫描结果融合去重</text>
+  <text x="372" y="382" class="card-title">典型案例</text>
+  <text x="372" y="402" class="card-sub">· 接入寒武纪 MLU / 摩尔线程 / 壁仞</text>
+  <text x="372" y="420" class="card-sub">· 挂载 npu-smi / hy-smi 型号富化探针</text>
+
+  <line x1="640" y1="268" x2="670" y2="268" stroke="#64748B" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Level 3 -->
+  <rect x="672" y="96" width="286" height="346" rx="14" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="672" y="96" width="286" height="44" rx="14" fill="#2563EB"/>
+  <text x="815" y="123" text-anchor="middle" class="lv-badge">L3 · 自定义模板安装器</text>
+  <rect x="690" y="154" width="186" height="24" rx="12" fill="#EFF6FF" stroke="#93C5FD"/>
+  <text x="783" y="170" text-anchor="middle" class="card-tag" fill="#1D4ED8">实现 1 个 ComponentInstaller</text>
+  <text x="690" y="202" class="card-title">适用场景</text>
+  <text x="690" y="222" class="card-text">· 非单一 DaemonSet 的复杂厂商组件</text>
+  <text x="690" y="240" class="card-text">· 需联动多 ConfigMap / Webhook / CRD</text>
+  <text x="690" y="258" class="card-text">· 需桥接 Helm Chart 或外部 Operator</text>
+  <text x="690" y="290" class="card-title">接入方式</text>
+  <text x="690" y="310" class="card-text">· 按模板名注册 ComponentInstaller</text>
+  <text x="690" y="328" class="card-text">· Profile 组件声明 template: &lt;name&gt;</text>
+  <text x="690" y="346" class="card-text">· 自动融入统一状态机与 CRD/PG 观测</text>
+  <text x="690" y="382" class="card-title">典型案例</text>
+  <text x="690" y="402" class="card-sub">· 昇腾 MindX DL 全家桶（NPU+Exporter）</text>
+  <text x="690" y="420" class="card-sub">· 自定义 Helm / Operator CR 安装封装</text>
+
+  <line x1="958" y1="268" x2="988" y2="268" stroke="#64748B" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Level 4 -->
+  <rect x="990" y="96" width="256" height="346" rx="14" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="990" y="96" width="256" height="44" rx="14" fill="#7C3AED"/>
+  <text x="1118" y="123" text-anchor="middle" class="lv-badge">L4 · 切换驱动与独立插件</text>
+  <rect x="1008" y="154" width="218" height="24" rx="12" fill="#F5F3FF" stroke="#C4B5FD"/>
+  <text x="1117" y="170" text-anchor="middle" class="card-tag" fill="#6D28D9">ModeSwitchDriver / Plugin</text>
+  <text x="1008" y="202" class="card-title">适用场景</text>
+  <text x="1008" y="222" class="card-text">· 新增虚拟化模式安全切换</text>
+  <text x="1008" y="240" class="card-text">· 反向回切（虚拟化 → 直通）</text>
+  <text x="1008" y="258" class="card-text">· 全新独立调和机制（如动态 MIG）</text>
+  <text x="1008" y="290" class="card-title">接入方式</text>
+  <text x="1008" y="310" class="card-text">· 实现 ModeSwitchDriver 注册 1 行</text>
+  <text x="1008" y="328" class="card-text">· 复用全套 Cordon/占用/去重/回滚</text>
+  <text x="1008" y="346" class="card-text">· 独立 Plugin 走 Extensions 零改表</text>
+  <text x="1008" y="382" class="card-title">典型案例</text>
+  <text x="1008" y="402" class="card-sub">· 华为昇腾 NPU 直通 ↔ vNPU 切换</text>
+  <text x="1008" y="420" class="card-sub">· 海光 DCU ↔ vDCU / 动态切分插件</text>
+
+  <!-- Bottom Invariant Banner -->
+  <rect x="36" y="464" width="1210" height="52" rx="10" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.2"/>
+  <text x="641" y="495" text-anchor="middle" class="foot">扩展不变量：无论处于 L1 ~ L4 哪一级扩展，均无需修改控制面主干、PG 表结构、周期同步引擎、合并上报器与通用切换安全状态机</text>
+</svg>
